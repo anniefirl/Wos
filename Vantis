@@ -1609,6 +1609,7 @@ end
 local clickGui -- forward: defined with the drop helpers below
 local findHeldTool -- forward: fetchInventoryData calls it; defined below
 local btnUsable -- forward: drop/confirm finders call it; defined below
+local holdDropSpot -- forward: refreshInventory calls it; defined below
 
 local function findInventoryGui()
   local pg = getPlayerGui()
@@ -1785,10 +1786,12 @@ local function vuClick(btn)
   return sent
 end
 
--- fallback bag open: many games toggle the bag on B / Tab / I / M. tries
--- each key and stops as soon as the frame reads open. never throws.
+-- fallback bag open: many games toggle the bag on B / Tab / M. tries each
+-- key and stops as soon as the frame reads open. NOTE: no I or O here -
+-- those are Roblox's zoom keys, pressing I visibly zooms the camera in.
+-- never throws.
 local function pressBagKeys()
-  for _, kc in ipairs({Enum.KeyCode.B, Enum.KeyCode.Tab, Enum.KeyCode.I, Enum.KeyCode.M}) do
+  for _, kc in ipairs({Enum.KeyCode.B, Enum.KeyCode.Tab, Enum.KeyCode.M}) do
     pcall(function() keyDown(kc) end)
     task.wait(0.08)
     pcall(function() keyUp(kc) end)
@@ -1807,7 +1810,7 @@ end
 
 -- drives the bag to a real open/closed state through the game's OWN button:
 -- signal click first (free when the executor supports it), verify, then a
--- real VIM click when the state did not move, then keybinds (B/Tab/I/M),
+-- real VIM click when the state did not move, then keybinds (B/Tab/M),
 -- then the Visible flip as last resort. a never-opened bag may have NO
 -- frame at all, so the button + keys are tried even when getInvFrame()
 -- is nil (the old code gave up on a nil frame). logs which path worked so
@@ -1894,7 +1897,10 @@ end
 -- ghosts. never throws. returns true when the bag ends open.
 local function refreshInventory()
   setBagOpen(false)
-  return setBagOpen(true)
+  holdDropSpot()
+  local ok = setBagOpen(true)
+  holdDropSpot()
+  return ok
 end
 
 -- Drop spot: while auto drop runs, the player is frozen here pitched
@@ -2034,7 +2040,7 @@ end
 -- whole rig + PlatformStand + kill fall velocity), only the teleport is
 -- throttled. a hard fall (Y well under the spot) re-pins immediately,
 -- ignoring the throttle, so the player never slides to the ground.
-local function holdDropSpot()
+holdDropSpot = function()
   pcall(function()
     local hrp = chestHRP()
     if not hrp then return end
@@ -2063,8 +2069,22 @@ local function holdDropSpot()
         lastPinTime = now
         pcall(function() hrp.Anchored = false end)
         zeroMotion(hrp)
+        -- a flung rig carries momentum in every limb, not just the root:
+        -- kill the whole assembly so the re-pin sticks instead of sliding.
+        pcall(function()
+          local char = LP and LP.Character or nil
+          if char ~= nil then
+            for _, d in ipairs(char:GetDescendants()) do
+              pcall(function()
+                d.AssemblyLinearVelocity = Vector3.zero
+                d.AssemblyAngularVelocity = Vector3.zero
+              end)
+            end
+          end
+        end)
         pcall(function() hrp.CFrame = dropSpotCFrame() end)
         zeroMotion(hrp)
+        if fell then say("Drop hold: re-pinned after fall") end
       end
     end
     pcall(function() hrp.Anchored = true end)
@@ -2728,8 +2748,12 @@ local function dropUnitOnce(itemName, myToken)
   -- turbo poll: immediate check first (popup is usually already there
   -- after a real click), then short beats. normal = same ~1.5s window the
   -- patient version had at 0.25s; multidrop = ~0.36s window for speed.
+  -- the hold runs inside the poll: a 30-beat poll is ~2.4s with nothing
+  -- else maintaining the freeze, and that window is where the player
+  -- used to fall through.
   for i = 1, pollN do
     if cancelledDrop(myToken) then return "stopped" end
+    if i % 5 == 1 then holdDropSpot() end
     local frameC = getInvFrame()
     confirmBtn = findConfirmFast(frameC, dropBtn)
     if not confirmBtn and i % 3 == 1 then
@@ -2848,6 +2872,7 @@ local function dropSpamRandom(myToken)
   end
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   fetchInventoryData()
+  holdDropSpot()
   local units = 0
   local flatRebuilds = 0
   local lastTotal = totalDropUnits()
@@ -2882,9 +2907,12 @@ local function dropSpamRandom(myToken)
     holdDropSpot()
     local present = presentDropNames()
     if #present == 0 then
-      -- confirm on a FRESH list: truly empty, or just ghosts.
+      -- confirm on a FRESH list: truly empty, or just ghosts. hold across
+      -- the rebuilds so the freeze never lapses mid-check.
+      holdDropSpot()
       refreshInventory()
       if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+      holdDropSpot()
       present = presentDropNames()
       if #present == 0 then
         refreshInventory()
