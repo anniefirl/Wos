@@ -85,37 +85,29 @@ local Flags = { Drop = false, NpcFarm = false, Combo = false, NoV = false,
   Skills = { M1 = true, M2 = true, E = true, R = true,
     G = true, C = true, X = true, V = true } }
 
--- created by the UI below, callbacks only use them later
-local status = nil
-local countLabel = nil
-local console = nil
-local farmStatus = nil
-local farmCount = nil
-local heightSlider = nil
-local npcDropdown = nil
-local dropsLoadedLabel = nil
-local dropToggle = nil
-local farmToggle = nil
-local chestStatus = nil
-local chestCount = nil
-local chestAuto = nil
+-- UI handles, grouped: the main chunk is near Lua's 200-local limit, so the
+-- thirteen element refs share one table instead of thirteen locals.
+local UI = { status = nil, console = nil, farmStatus = nil, farmCount = nil,
+  heightSlider = nil, npcDropdown = nil, dropsLoadedLabel = nil,
+  dropToggle = nil, farmToggle = nil, chestStatus = nil, chestCount = nil,
+  chestAuto = nil }
 
 local function say(msg)
   print(msg)
-  if console then pcall(function() console:Write(msg) end) end
+  if UI.console then pcall(function() UI.console:Write(msg) end) end
 end
 
 local function setStatus(msg)
   print(msg)
-  if status then pcall(function() status:Set(msg) end) end
-  if farmStatus then pcall(function() farmStatus:Set(msg) end) end
-  if chestStatus then pcall(function() chestStatus:Set(msg) end) end
-  if console then pcall(function() console:Write(msg) end) end
+  if UI.status then pcall(function() UI.status:Set(msg) end) end
+  if UI.farmStatus then pcall(function() UI.farmStatus:Set(msg) end) end
+  if UI.chestStatus then pcall(function() UI.chestStatus:Set(msg) end) end
+  if UI.console then pcall(function() UI.console:Write(msg) end) end
 end
 
 local function refreshCounter(opened, total)
   local msg = "Opened: " .. opened .. " / " .. total
-  if chestCount then pcall(function() chestCount:Set(msg) end) end
+  if UI.chestCount then pcall(function() UI.chestCount:Set(msg) end) end
   print(msg)
 end
 
@@ -946,8 +938,8 @@ local function followTarget(name)
       task.wait(0.3)
     end
   end
-  if farmCount then
-    pcall(function() farmCount:Set("NPCs: " .. (cycles > 0 and 1 or 0)) end)
+  if UI.farmCount then
+    pcall(function() UI.farmCount:Set("NPCs: " .. (cycles > 0 and 1 or 0)) end)
   end
   say("Unlocked " .. name .. " (" .. cycles .. " rotations)")
   return cycles > 0 and 1 or 0
@@ -1036,8 +1028,8 @@ local function farmNpcsOnce()
   else
     setStatus("Status: hovering (" .. visited .. " npc)")
   end
-  if farmCount then
-    pcall(function() farmCount:Set("NPCs: " .. visited) end)
+  if UI.farmCount then
+    pcall(function() UI.farmCount:Set("NPCs: " .. visited) end)
   end
   say("NPCs: " .. visited)
   return visited
@@ -1067,7 +1059,7 @@ local openRemoteCheckedAt = 0
 local function updateChestCount()
   local range = math.max(1, Flags.To - Flags.From + 1)
   local msg = "Opened: " .. uniqueOpened .. " / " .. range .. " (" .. totalOpens .. " total)"
-  if chestCount then pcall(function() chestCount:Set(msg) end) end
+  if UI.chestCount then pcall(function() UI.chestCount:Set(msg) end) end
   print(msg)
 end
 
@@ -1906,9 +1898,9 @@ local function refreshInventory()
 end
 
 -- Drop spot: while auto drop runs, the player is frozen here pitched
--- 35 degrees (user asked: rotate the PLAYER 35 deg, not just the camera).
+-- 50 degrees (user asked: rotate the PLAYER 50 deg, not just the camera).
 local DropSpotX, DropSpotY, DropSpotZ = 298, 17, 207
-local DROP_PITCH_DEG = 35
+local DROP_PITCH_DEG = 50
 
 local function zeroMotion(hrp)
   pcall(function()
@@ -1978,7 +1970,7 @@ end
 -- full freeze, skipped when already placed+anchored: unanchor FIRST (a CFrame
 -- set on an already-anchored part does not always replicate, so the server
 -- snaps the character back), kill all velocity, double-set the pitched
--- 35-degree CFrame, then anchor the whole rig + PlatformStand. camera
+-- 50-degree CFrame, then anchor the whole rig + PlatformStand. camera
 -- looks down at the drop pile.
 local function freezeAtDropSpot()
   local hrp = chestHRP()
@@ -3160,8 +3152,8 @@ Window:Notify({ Title = "Serene", Text = "Loaded. Pick a tab to begin.", Duratio
 
 local MainTab = Window:AddTab("Main", "home")
 
-status = MainTab:AddLabel("Status: idle", "activity")
-dropsLoadedLabel = MainTab:AddLabel("Drops module: not loaded", "package")
+UI.status = MainTab:AddLabel("Status: idle", "activity")
+UI.dropsLoadedLabel = MainTab:AddLabel("Drops module: not loaded", "package")
 
 MainTab:AddButton({
   Title    = "Load Drops Module",
@@ -3170,7 +3162,7 @@ MainTab:AddButton({
   Text     = "Load",
   Callback = function()
     Flags.DropsLoaded = true
-    if dropsLoadedLabel then dropsLoadedLabel:Set("Drops module: ready (built in)") end
+    if UI.dropsLoadedLabel then UI.dropsLoadedLabel:Set("Drops module: ready (built in)") end
     fetchInventoryData()
     setStatus("Status: drops module ready")
     Window:Notify({ Title = "Modules", Text = "Drops ready", Duration = 2 })
@@ -3188,15 +3180,15 @@ MainTab:AddLabel("Controls: hold F block, tap F parry (beats Bloodbath), Ctrl da
 MainTab:AddLabel("Storage: Dio storyline unlocks Stand Storage. unused Specialized Arrows = free extra storage", "box")
 MainTab:AddLabel("Codes: Menu > Settings/Stats > Codes box (case-sensitive, most need Lv 10-25). check Discord", "ticket")
 
-console = MainTab:AddConsole({ Title = "Activity Log", Height = 110 })
-console:Write("Serene loaded - farm in the Farm tab, chests in the Chests tab")
+UI.console = MainTab:AddConsole({ Title = "Activity Log", Height = 110 })
+UI.console:Write("Serene loaded - farm in the Farm tab, chests in the Chests tab")
 
 local FarmTab = Window:AddTab("Farm", "sprout")
 
-farmStatus = FarmTab:AddLabel("Status: idle", "activity")
-farmCount = FarmTab:AddLabel("NPCs: 0", "trophy")
+UI.farmStatus = FarmTab:AddLabel("Status: idle", "activity")
+UI.farmCount = FarmTab:AddLabel("NPCs: 0", "trophy")
 
-farmToggle = FarmTab:AddToggle({
+UI.farmToggle = FarmTab:AddToggle({
   Title    = "Farm NPCs",
   Subtitle = "Teleports above each target NPC",
   Icon     = "swords",
@@ -3216,7 +3208,7 @@ farmToggle = FarmTab:AddToggle({
   end,
 })
 
-npcDropdown = FarmTab:AddDropdown({
+UI.npcDropdown = FarmTab:AddDropdown({
   Title   = "Target NPC",
   Icon    = "crosshair",
   Options = {"All", "Thug", "Speedwagon Gang Member", "Strong Thug",
@@ -3244,13 +3236,13 @@ npcDropdown = FarmTab:AddDropdown({
       local wantH = 6
       if info ~= nil and info.ranged then wantH = 12 end
       Flags.NpcHeight = wantH
-      pcall(function() if heightSlider then heightSlider:Set(wantH) end end)
+      pcall(function() if UI.heightSlider then UI.heightSlider:Set(wantH) end end)
       say("NPC target: " .. npcTip(npcTarget) .. " (hover auto-set " .. wantH .. ")")
     end
   end,
 })
 
-heightSlider = FarmTab:AddSlider({
+UI.heightSlider = FarmTab:AddSlider({
   Title    = "Hover Height",
   Subtitle = "Studs offset (auto-set on target pick, adjustable)",
   Icon     = "arrow-up",
@@ -3315,7 +3307,7 @@ FarmTab:AddButton({
     followToken = followToken + 1
     setFloat(false)
     setNoclip(false)
-    pcall(function() if farmToggle then farmToggle:Set(false) end end)
+    pcall(function() if UI.farmToggle then UI.farmToggle:Set(false) end end)
     say("Landed - physics back to normal")
     setStatus("Status: stopped")
   end,
@@ -3396,10 +3388,10 @@ Flags.MaxTries = 3
 
 local ChestsTab = Window:AddTab("Chests", "archive")
 
-chestStatus = ChestsTab:AddLabel("Status: idle", "activity")
-chestCount = ChestsTab:AddLabel("Opened: 0 / 54 (0 total)", "trophy")
+UI.chestStatus = ChestsTab:AddLabel("Status: idle", "activity")
+UI.chestCount = ChestsTab:AddLabel("Opened: 0 / 54 (0 total)", "trophy")
 
-chestAuto = ChestsTab:AddToggle({
+UI.chestAuto = ChestsTab:AddToggle({
   Title    = "Auto Collect",
   Subtitle = "Loops 1->54 in order",
   Icon     = "repeat",
@@ -3553,7 +3545,7 @@ ChestsTab:AddButton({
   Callback = function()
     Flags.Auto = false
     sweepToken = sweepToken + 1
-    pcall(function() if chestAuto then chestAuto:Set(false) end end)
+    pcall(function() if UI.chestAuto then UI.chestAuto:Set(false) end end)
     setStatus("Status: stopped")
     say("Stopped")
   end,
@@ -3573,7 +3565,7 @@ ChestsTab:AddButton({
 
 local DropsTab = Window:AddTab("Drops", "package")
 
-dropToggle = DropsTab:AddToggle({
+UI.dropToggle = DropsTab:AddToggle({
   Title    = "Auto Drop",
   Subtitle = "Spam-drops arrows/fruit in random order (rebuilds as it goes)",
   Icon     = "package",
@@ -3664,6 +3656,186 @@ DropsTab:AddLabel("Chests (hold E): one reward each - arrow, locacaca, gold or s
 DropsTab:AddLabel("Arrows: dailies/butler (specialized = 5 tokens), bounty 2pts (shiny 8), codes, domains, John G. Legend quest. pity: shiny/legendary every 20 arrows.", "gift")
 DropsTab:AddLabel("Roka resets stand/spec (keeps level/gold/stored): chests, bounty shop, domains, butler tokens.", "apple")
 
+-- Teleport tab: saved spots + custom XYZ. instant, or Glide-speed when
+-- Move Method is Glide (same 150 studs/s tween the farm uses). unanchors
+-- the drop rig first so a frozen character can teleport away. never throws.
+-- NOTE: one table + one global function only: the main chunk is near
+-- Lua's 200-local limit, so no extra main-chunk locals are declared here
+-- (the tab handle lives in the do-block below).
+local Teleport = { selected = 1, tx = "-4506.1621", ty = "-1.1367", tz = "25.0742",
+  spots = {
+    { name = "Spot 1", sub = "-4506.16, -1.14, 25.07",
+      x = -4506.1621, y = -1.1367, z = 25.0742 },
+    { name = "Spot 2", sub = "-4613.32, 13.70, -730.17",
+      x = -4613.3228, y = 13.7031, z = -730.1722 },
+  } }
+
+teleportToPos = function(x, y, z, label)
+  local hrp = getPlayerHRP()
+  if hrp == nil then
+    setStatus("Status: waiting for character...")
+    say("Teleport: no character yet")
+    return false
+  end
+  -- a seat weld drags the character back after the teleport (same as pinTo).
+  pcall(function()
+    local hum = getHumanoid()
+    if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
+  end)
+  task.wait(0.05)
+  -- leave the drop freeze behind: teleporting while anchored snaps back.
+  pcall(function() if activeTween ~= nil then activeTween:Cancel() end end)
+  activeTween = nil
+  pcall(function() hrp.Anchored = false end)
+  anchorChar(false)
+  setDropPlatform(false)
+  zeroMotion(hrp)
+  setNoclip(true)
+  local dest = Vector3.new(x, y, z)
+  local cf = CFrame.new(dest.X, dest.Y, dest.Z)
+  local arrived = false
+  if Flags.FarmMethod == "Glide" then
+    local glided = false
+    pcall(function()
+      if TweenService ~= nil and TweenService.Create ~= nil then
+        local dist = 0
+        pcall(function() dist = (cf.Position - hrp.CFrame.Position).Magnitude end)
+        local t = math.max(dist / 150, 0.1)
+        activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = cf})
+        activeTween:Play()
+        task.wait(t + 0.1)
+        activeTween = nil
+        glided = true
+      end
+    end)
+    if not glided then
+      pcall(function() hrp.CFrame = cf end)
+    end
+  else
+    pcall(function() hrp.CFrame = cf end)
+  end
+  task.wait(0.2)
+  pcall(function()
+    local p = hrp.Position
+    local dx, dy, dz = p.X - x, p.Y - y, p.Z - z
+    arrived = math.sqrt(dx * dx + dy * dy + dz * dz) <= 8
+  end)
+  if not Flags.NpcFarm then setNoclip(false) end
+  label = label or (x .. ", " .. y .. ", " .. z)
+  if arrived then
+    setStatus("Status: teleported (" .. label .. ")")
+    say("Teleported to " .. label .. " (" .. x .. ", " .. y .. ", " .. z .. ")")
+  else
+    setStatus("Status: teleport sent (" .. label .. ")")
+    say("Teleport sent to " .. label .. " - verify arrived (server may pull back, try Glide)")
+  end
+  return arrived
+end
+
+do
+local TeleportTab = Window:AddTab("Teleport", "map-pin")
+
+TeleportTab:AddDropdown({
+  Title   = "Saved Spot",
+  Icon    = "map-pin",
+  Options = {"Spot 1 (-4506, -1, 25)", "Spot 2 (-4613, 14, -730)"},
+  Default = 1,
+  Callback = function(selected)
+    if type(selected) == "number" then
+      Teleport.selected = selected
+    else
+      if selected == "Spot 2 (-4613, 14, -730)" then Teleport.selected = 2
+      else Teleport.selected = 1 end
+    end
+    local s = Teleport.spots[Teleport.selected]
+    say("Teleport spot: " .. s.name .. " (" .. s.sub .. ")")
+  end,
+})
+
+TeleportTab:AddButton({
+  Title    = "Teleport to Spot",
+  Subtitle = "Goes to the dropdown spot above",
+  Icon     = "navigation",
+  Text     = "Go",
+  Callback = function()
+    local s = Teleport.spots[Teleport.selected]
+    task.spawn(function()
+      teleportToPos(s.x, s.y, s.z, s.name)
+    end)
+  end,
+})
+
+TeleportTab:AddButton({
+  Title    = "Spot 1",
+  Subtitle = "-4506.16, -1.14, 25.07",
+  Icon     = "map-pin",
+  Text     = "TP1",
+  Callback = function()
+    local s = Teleport.spots[1]
+    task.spawn(function()
+      teleportToPos(s.x, s.y, s.z, s.name)
+    end)
+  end,
+})
+
+TeleportTab:AddButton({
+  Title    = "Spot 2",
+  Subtitle = "-4613.32, 13.70, -730.17",
+  Icon     = "map-pin",
+  Text     = "TP2",
+  Callback = function()
+    local s = Teleport.spots[2]
+    task.spawn(function()
+      teleportToPos(s.x, s.y, s.z, s.name)
+    end)
+  end,
+})
+
+TeleportTab:AddTextBox({
+  Title       = "Custom X",
+  Icon        = "hash",
+  Placeholder = "-4506.1621",
+  Default     = "-4506.1621",
+  Callback    = function(text) Teleport.tx = text end,
+})
+
+TeleportTab:AddTextBox({
+  Title       = "Custom Y",
+  Icon        = "hash",
+  Placeholder = "-1.1367",
+  Default     = "-1.1367",
+  Callback    = function(text) Teleport.ty = text end,
+})
+
+TeleportTab:AddTextBox({
+  Title       = "Custom Z",
+  Icon        = "hash",
+  Placeholder = "25.0742",
+  Default     = "25.0742",
+  Callback    = function(text) Teleport.tz = text end,
+})
+
+TeleportTab:AddButton({
+  Title    = "Custom XYZ",
+  Subtitle = "Teleports to the X/Y/Z above",
+  Icon     = "crosshair",
+  Text     = "Go",
+  Callback = function()
+    local x, y, z = tonumber(Teleport.tx), tonumber(Teleport.ty), tonumber(Teleport.tz)
+    if x == nil or y == nil or z == nil then
+      say("Teleport: XYZ must all be numbers")
+      setStatus("Status: bad XYZ - numbers only")
+      return
+    end
+    task.spawn(function()
+      teleportToPos(x, y, z, "custom")
+    end)
+  end,
+})
+
+TeleportTab:AddLabel("Spots: Spot 1 = (-4506.16, -1.14, 25.07). Spot 2 = (-4613.32, 13.70, -730.17). Glide mode flies at 150 studs/s if Instant gets pulled back.", "info")
+end
+
 local IntelTab = Window:AddTab("Intel", "book")
 
 IntelTab:AddLabel("Route: London 1-12 -> NY + Sewers 12-28 -> Hamon 21+ -> Desert 30+ -> Cairo/Misty 40+", "info")
@@ -3707,7 +3879,7 @@ end)
 if FALLBACK then
   print("Demo: Serene running with display stubs (no live game).")
   Flags.DropsLoaded = loadModule("Drops")
-  if dropsLoadedLabel then dropsLoadedLabel:Set("Drops module: ready") end
+  if UI.dropsLoadedLabel then UI.dropsLoadedLabel:Set("Drops module: ready") end
   refreshCounter(0, 54)
   do
     local function makeDemoNpc(name, x)
@@ -3813,6 +3985,11 @@ if FALLBACK then
       print("Demo: 3-item inventory placed (stand-ins).")
       dropSpamRandom(nil)
       say("Drop demo: all stacks to 0 (pass done)")
+      -- teleport demo: proves the Teleport tab path moves the character.
+      do
+        local ok = teleportToPos(-4506.1621, -1.1367, 25.0742, "Spot 1")
+        say("Teleport demo: Spot 1 " .. (ok and "reached" or "sent"))
+      end
     end
   end
   setStatus("Status: ready - pick a tab")
