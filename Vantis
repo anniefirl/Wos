@@ -2455,7 +2455,9 @@ end
 
 local function findDropButtonIn(container, exceptBtn, preAll)
   if not container then return nil end
-  for _, nm in ipairs({"Drop", "DropItem", "DropAll", "Discard", "Delete", "Trash", "Toss"}) do
+  -- this game's button is literally named "DropButton" - exact first, so a
+  -- stray "Drop" elsewhere can never shadow it.
+  for _, nm in ipairs({"DropButton", "Drop", "DropItem", "DropAll", "Discard", "Delete", "Trash", "Toss"}) do
     local b = nil
     pcall(function() b = container:FindFirstChild(nm, true) end)
     if b and b ~= exceptBtn and btnUsable(b) then return b end
@@ -2636,6 +2638,27 @@ local function findConfirmFast(frame, exceptBtn)
   return nil
 end
 
+-- this game's drop confirm is a generic Yes/No popup OUTSIDE the bag
+-- (Interactions.YesOrNoFrame + YesButton), not a Conform button. only
+-- returns it when the popup reads open: a hidden frame with a "visible"
+-- button is the idle state, not a prompt. never throws.
+local function findYesNoButton()
+  local pg = getPlayerGui()
+  if not pg then return nil end
+  local popup = nil
+  pcall(function() popup = pg:FindFirstChild("YesOrNoFrame", true) end)
+  if not popup then return nil end
+  local shown = true
+  pcall(function()
+    if popup.Visible == false then shown = false end
+  end)
+  if not shown then return nil end
+  local yes = nil
+  pcall(function() yes = popup:FindFirstChild("YesButton", true) end)
+  if yes and btnUsable(yes) then return yes end
+  return nil
+end
+
 -- SPAM drop: arrows + fruit in RANDOM order, one unit per cycle, instead of
 -- emptying legendary -> shiny -> stand -> locacaca in sequence. interleaving
 -- is faster in-game (no per-stack stalls), and the bag only closes +
@@ -2692,6 +2715,12 @@ local function dropUnitOnce(itemName, myToken)
   local tool = findHeldTool(itemName)
   if guiSlot == nil and tool == nil then return "nosuch" end
   local slot = guiSlot or tool
+  -- baseline for instant-drop detection: this game drops with no popup, so
+  -- a shrunken stack IS the success signal.
+  local before = 1
+  pcall(function()
+    if guiSlot then before = parseSlotCount(guiSlot) or 1 end
+  end)
   if guiSlot then
     clickGui(guiSlot)
     task.wait(wClick)
@@ -2713,6 +2742,7 @@ local function dropUnitOnce(itemName, myToken)
   -- one snapshot serves both the pre-confirm and the Drop lookup.
   local frameB, snapB = snapshotFrame()
   local preConfirm = findConfirmButton(nil, frameB, snapB)
+  if not preConfirm then preConfirm = findYesNoButton() end
   if preConfirm then
     clickGui(preConfirm)
     say("Conform pressed for " .. itemName)
@@ -2768,6 +2798,7 @@ local function dropUnitOnce(itemName, myToken)
     return "fired"
   end
   local confirmBtn = nil
+  local droppedFast = false
   -- turbo poll: immediate check first (popup is usually already there
   -- after a real click), then short beats. normal = same ~1.5s window the
   -- patient version had at 0.25s; multidrop = ~0.36s window for speed.
@@ -2779,10 +2810,20 @@ local function dropUnitOnce(itemName, myToken)
     if i % 5 == 1 then holdDropSpot() end
     local frameC = getInvFrame()
     confirmBtn = findConfirmFast(frameC, dropBtn)
+    if not confirmBtn then confirmBtn = findYesNoButton() end
     if not confirmBtn and i % 3 == 1 then
       local snapC = nil
       if frameC then pcall(function() snapC = frameC:GetDescendants() end) end
       confirmBtn = findConfirmButton(dropBtn, frameC, snapC)
+      if not confirmBtn and frameC then
+        -- instant drop: this game drops with no popup - the stack already
+        -- shrank (or the slot vanished) since the Drop press.
+        local nowS, nowC = findItemSlotIn(frameC, itemName, snapC)
+        if nowS == nil or (nowC or 1) < before then
+          droppedFast = true
+          break
+        end
+      end
     end
     if confirmBtn then break end
     task.wait(pollW)
@@ -2792,6 +2833,21 @@ local function dropUnitOnce(itemName, myToken)
     say("Conform pressed for " .. itemName)
     task.wait(wSettle)
     return "fired"
+  end
+  if droppedFast then
+    say("Dropped " .. itemName .. " (no confirm)")
+    task.wait(wSettle)
+    return "fired"
+  end
+  -- last chance before the keyboard path: recount - the final beats may
+  -- have landed the drop with no popup at all.
+  do
+    local s, c = findItemSlot(itemName)
+    if s == nil or (c or 1) < before then
+      say("Dropped " .. itemName .. " (no confirm)")
+      task.wait(wSettle)
+      return "fired"
+    end
   end
   -- no popup after a real Drop press: try the keyboard path once before
   -- calling it stuck (some confirm popups only listen to keys). still
@@ -2803,9 +2859,16 @@ local function dropUnitOnce(itemName, myToken)
     local frameK = getInvFrame()
     local kb = findConfirmFast(frameK, dropBtn)
     if not kb then kb = findConfirmButton(dropBtn, frameK, nil) end
+    if not kb then kb = findYesNoButton() end
     if kb then
       clickGui(kb)
       say("Conform pressed for " .. itemName .. " (key)")
+      task.wait(wSettle)
+      return "fired"
+    end
+    local s, c = findItemSlot(itemName)
+    if s == nil or (c or 1) < before then
+      say("Dropped " .. itemName .. " (key, no confirm)")
       task.wait(wSettle)
       return "fired"
     end
@@ -3994,52 +4057,64 @@ if FALLBACK then
     Flags.From, Flags.To = savedFrom, savedTo
     updateChestCount()
     say("Chest demo: 8/8 opened")
-    -- demo inventory: slots with counts + a Drop button + a hidden Conform
-    -- popup, wired like the real game (Drop reveals Conform, Conform drops
-    -- one from the selected stack). then a real turbo pass empties it.
+    -- demo inventory mirrors the real game (YBA-style): BaseGui > Overlay
+    -- > InventoryFrame > ItemFrame > ItemList holds ImageButton slots named
+    -- exactly ("LegendaryArrow") with an "xN" TextLabel child; the sibling
+    -- DropButton drops one off the selected stack instantly, no confirm
+    -- popup. then a real turbo pass empties it.
     do
       local pg = Instance.new("PlayerGui")
       pg.Name = "PlayerGui"
       LP.PlayerGui = pg
-      local frame = Instance.new("ScreenGui")
+      local base = Instance.new("ScreenGui")
+      base.Name = "BaseGui"
+      base.Enabled = true
+      base.Parent = pg
+      local overlay = Instance.new("Frame")
+      overlay.Name = "Overlay"
+      overlay.Parent = base
+      local frame = Instance.new("Frame")
       frame.Name = "InventoryFrame"
-      frame.Enabled = true
-      frame.Parent = pg
+      frame.Visible = true
+      frame.Parent = overlay
+      local itemFrame = Instance.new("Frame")
+      itemFrame.Name = "ItemFrame"
+      itemFrame.Parent = frame
+      local itemList = Instance.new("ScrollingFrame")
+      itemList.Name = "ItemList"
+      itemList.Parent = itemFrame
       local selectedSlot = nil
-      local conform = Instance.new("TextButton")
-      conform.Name = "Conform"
-      conform.Text = "Conform"
-      conform.Visible = false
-      conform.Parent = frame
       local function makeDemoSlot(itemName, count)
-        local slot = Instance.new("TextButton")
+        local slot = Instance.new("ImageButton")
         slot.Name = itemName
-        slot.Text = itemName .. " x" .. count
-        slot.Parent = frame
+        slot.Visible = true
+        slot.Parent = itemList
+        local lab = Instance.new("TextLabel")
+        lab.Name = "TextLabel"
+        lab.Text = "x" .. count
+        lab.Parent = slot
         slot._left = count
         slot.Activated:Connect(function() selectedSlot = slot end)
         return slot
       end
-      makeDemoSlot("Legendary Arrow", 3)
-      makeDemoSlot("Stand Arrow", 1)
-      makeDemoSlot("Locacaca Fruit", 2)
-      local dropBtn = Instance.new("TextButton")
-      dropBtn.Name = "Drop"
-      dropBtn.Text = "Drop"
-      dropBtn.Parent = frame
+      makeDemoSlot("LegendaryArrow", 3)
+      makeDemoSlot("StandArrow", 1)
+      makeDemoSlot("LocacacaFruit", 2)
+      local dropBtn = Instance.new("ImageButton")
+      dropBtn.Name = "DropButton"
+      dropBtn.Visible = true
+      dropBtn.Parent = itemFrame
       dropBtn.Activated:Connect(function()
-        if selectedSlot ~= nil then conform.Visible = true end
-      end)
-      conform.Activated:Connect(function()
         if selectedSlot == nil then return end
         selectedSlot._left = selectedSlot._left - 1
         if selectedSlot._left <= 0 then
           selectedSlot:Destroy()
           selectedSlot = nil
         else
-          selectedSlot.Text = selectedSlot.Name .. " x" .. selectedSlot._left
+          for _, c in ipairs(selectedSlot:GetChildren()) do
+            if c.ClassName == "TextLabel" then c.Text = "x" .. selectedSlot._left end
+          end
         end
-        conform.Visible = false
       end)
       print("Demo: 3-item inventory placed (stand-ins).")
       dropSpamRandom(nil)
