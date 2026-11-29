@@ -1610,6 +1610,8 @@ local clickGui -- forward: defined with the drop helpers below
 local findHeldTool -- forward: fetchInventoryData calls it; defined below
 local btnUsable -- forward: drop/confirm finders call it; defined below
 local holdDropSpot -- forward: refreshInventory calls it; defined below
+local setDropPlatform -- forward: glideToDropSpot calls it; defined below
+local anchorChar -- forward: glideToDropSpot calls it; defined below
 
 local function findInventoryGui()
   local pg = getPlayerGui()
@@ -1903,8 +1905,12 @@ local function refreshInventory()
   return ok
 end
 
--- Drop spot: while auto drop runs, the player is frozen here pitched
--- 50 degrees (user asked: rotate the PLAYER 50 deg, not just the camera).
+-- Drop travel: NO CFrame anywhere in the drop path (user: CFrame breaks
+-- auto drop - use actual movement instead). the player FLIES to the drop
+-- spot on real physics (Heartbeat steers assembly velocity at the spot,
+-- plain Vector3 math, the CFrame API is never touched), pitched 50 degrees
+-- via Orientation, then anchors. physics motion passes the checks that
+-- snap back instant CFrame sets.
 local DropSpotX, DropSpotY, DropSpotZ = 298, 17, 207
 local DROP_PITCH_DEG = 50
 
@@ -1919,28 +1925,75 @@ local function zeroMotion(hrp)
   end)
 end
 
-local function dropSpotCFrame()
-  local pitch = 0
-  pcall(function() pitch = math.rad(-DROP_PITCH_DEG) end)
-  local cf = CFrame.new(DropSpotX, DropSpotY, DropSpotZ)
-  local rot = nil
-  pcall(function() rot = CFrame.Angles(pitch, 0, 0) end)
-  if cf ~= nil and rot ~= nil then
-    local composed = nil
-    pcall(function() composed = cf * rot end)
-    if composed ~= nil then return composed end
-  end
-  return cf
+-- flight to the drop spot: seat-stand, noclip + PlatformStand on,
+-- unanchored, zeroed, then REAL physics flight - each heartbeat points the
+-- assembly velocity at the spot, so the server sees ordinary motion and
+-- not a teleport. no Position/CFrame writes at all. returns true when
+-- arrival verifies within 8 studs. never throws.
+local function glideToDropSpot()
+  local hrp = chestHRP()
+  if not hrp then return false end
+  pcall(function()
+    local hum = getHumanoid()
+    if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
+  end)
+  task.wait(0.05)
+  setNoclip(true)
+  setDropPlatform(true)
+  pcall(function() hrp.Anchored = false end)
+  anchorChar(false)
+  zeroMotion(hrp)
+  local target = nil
+  pcall(function() target = Vector3.new(DropSpotX, DropSpotY, DropSpotZ) end)
+  if target == nil then return false end
+  local dist = 0
+  pcall(function()
+    if hrp.Position ~= nil then dist = (target - hrp.Position).Magnitude end
+  end)
+  if dist < 3 then return true end
+  -- velocity loop with an iteration cap: a heartbeat wait that never
+  -- yields (or a pinned spot) can never hang the thread. component math
+  -- only, so it runs on stock Lua too. never throws.
+  pcall(function()
+    if RunService == nil or RunService.Heartbeat == nil then return end
+    local hb = RunService.Heartbeat
+    if hb.Wait == nil then return end
+    local deadline = tick() + math.max(dist / 150, 2) + 5
+    local n = 0
+    while tick() < deadline and n < 2000 do
+      n = n + 1
+      local p = nil
+      pcall(function() p = hrp.Position end)
+      if p == nil then break end
+      local dx = target.X - p.X
+      local dy = target.Y - p.Y
+      local dz = target.Z - p.Z
+      local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+      if d <= 3 then break end
+      local s = 150 / math.max(d, 0.001)
+      pcall(function()
+        hrp.AssemblyLinearVelocity = Vector3.new(dx * s, dy * s, dz * s)
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.RotVelocity = Vector3.zero
+      end)
+      pcall(function() hb:Wait() end)
+    end
+  end)
+  zeroMotion(hrp)
+  -- 50-degree tilt via Orientation (a plain Vector3 write, not CFrame).
+  pcall(function()
+    hrp.Orientation = Vector3.new(-DROP_PITCH_DEG, 0, 0)
+  end)
+  local d = nil
+  pcall(function()
+    if hrp.Position ~= nil then d = (hrp.Position - target).Magnitude end
+  end)
+  return d ~= nil and d <= 8
 end
-
--- seconds between forced re-pins during a sustained drift. the anchor is
--- re-asserted EVERY cycle (cheap); only the teleport itself is throttled,
--- so a server pull never turns into a fall.
-local lastPinTime = 0
 
 -- PlatformStand stops the humanoid controller from fighting the anchor
 -- (that fight is what reads as "falls down instead of staying").
-local function setDropPlatform(on)
+setDropPlatform = function(on)
   pcall(function()
     local hum = getHumanoid()
     if hum ~= nil then
@@ -1952,7 +2005,7 @@ end
 
 -- anchor the whole rig, not just the root: one unanchored limb in a
 -- physics step can drag the assembly down even with an anchored HRP.
-local function anchorChar(on)
+anchorChar = function(on)
   pcall(function()
     local char = nil
     if LP then char = LP.Character end
@@ -1973,39 +2026,36 @@ local function anchorChar(on)
   end)
 end
 
--- full freeze, skipped when already placed+anchored: unanchor FIRST (a CFrame
--- set on an already-anchored part does not always replicate, so the server
--- snaps the character back), kill all velocity, double-set the pitched
--- 50-degree CFrame, then anchor the whole rig + PlatformStand. camera
--- looks down at the drop pile.
+-- seconds between forced glide-backs during a sustained drift. the anchor
+-- is re-asserted EVERY cycle (cheap); only the glide itself is throttled,
+-- so a server pull never turns into a fall.
+local lastPinTime = 0
+
+-- full freeze: glide to the spot when far, then anchor the whole rig +
+-- PlatformStand. skipped when already held at the spot. if the glide is
+-- rejected the player simply anchors where they stand - drops still work.
+-- never moves via CFrame - only the glide tween above. never throws.
 local function freezeAtDropSpot()
   local hrp = chestHRP()
   if not hrp then return nil end
-  local placed = false
+  local held = false
   pcall(function()
-    local p = hrp.Position
-    local dx = p.X - DropSpotX
-    local dy = p.Y - DropSpotY
-    local dz = p.Z - DropSpotZ
-    placed = math.sqrt(dx * dx + dy * dy + dz * dz) < 3 and hrp.Anchored == true
+    if hrp.Anchored == true and hrp.Position ~= nil then
+      local dx = hrp.Position.X - DropSpotX
+      local dy = hrp.Position.Y - DropSpotY
+      local dz = hrp.Position.Z - DropSpotZ
+      held = math.sqrt(dx * dx + dy * dy + dz * dz) < 3
+    end
   end)
-  if placed then
-    lastPinTime = tick()
+  if held then
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
     setDropPlatform(true)
     return hrp
   end
-  -- stand up first: a seat weld drags the character back after the teleport.
-  pcall(function()
-    local hum = getHumanoid()
-    if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
-  end)
-  task.wait(0.05)
-  setNoclip(true)
-  setDropPlatform(true)
-  pcall(function() hrp.Anchored = false end)
-  anchorChar(false)
+  if not glideToDropSpot() then
+    say("Drop glide rejected - dropping where you stand")
+  end
   zeroMotion(hrp)
   pcall(function()
     local char = LP and LP.Character or nil
@@ -2018,28 +2068,15 @@ local function freezeAtDropSpot()
       end
     end
   end)
-  pcall(function() hrp.CFrame = dropSpotCFrame() end)
-  task.wait(0.05)
-  pcall(function() hrp.CFrame = dropSpotCFrame() end)
-  zeroMotion(hrp)
   pcall(function() hrp.Anchored = true end)
   anchorChar(true)
-  lastPinTime = tick()
-  pcall(function()
-    local cam = workspace.CurrentCamera
-    if cam then
-      cam.CFrame = CFrame.new(
-        Vector3.new(DropSpotX, DropSpotY + 14, DropSpotZ + 4),
-        Vector3.new(DropSpotX, DropSpotY, DropSpotZ))
-    end
-  end)
   return hrp
 end
 
--- light maintenance between drops: ALWAYS re-assert the hold (anchor the
--- whole rig + PlatformStand + kill fall velocity), only the teleport is
--- throttled. a hard fall (Y well under the spot) re-pins immediately,
--- ignoring the throttle, so the player never slides to the ground.
+-- light maintenance between drops: ALWAYS re-assert the hold (whole rig
+-- anchor + PlatformStand + kill fall velocity). drifted or fell off the
+-- spot: glide back (throttled) instead of CFrame-snapping, then re-anchor.
+-- never throws.
 holdDropSpot = function()
   pcall(function()
     local hrp = chestHRP()
@@ -2056,35 +2093,21 @@ holdDropSpot = function()
     local drifted = true
     local fell = false
     pcall(function()
-      local p = hrp.Position
-      local dx = p.X - DropSpotX
-      local dy = p.Y - DropSpotY
-      local dz = p.Z - DropSpotZ
-      drifted = math.sqrt(dx * dx + dy * dy + dz * dz) > 2.5
-      fell = (DropSpotY - p.Y) > 4
+      if hrp.Position ~= nil then
+        local dx = hrp.Position.X - DropSpotX
+        local dy = hrp.Position.Y - DropSpotY
+        local dz = hrp.Position.Z - DropSpotZ
+        drifted = math.sqrt(dx * dx + dy * dy + dz * dz) > 2.5
+        fell = (DropSpotY - hrp.Position.Y) > 4
+      end
     end)
     if fell or drifted then
       local now = tick()
       if fell or (now - lastPinTime > 1.5) then
         lastPinTime = now
-        pcall(function() hrp.Anchored = false end)
+        glideToDropSpot()
         zeroMotion(hrp)
-        -- a flung rig carries momentum in every limb, not just the root:
-        -- kill the whole assembly so the re-pin sticks instead of sliding.
-        pcall(function()
-          local char = LP and LP.Character or nil
-          if char ~= nil then
-            for _, d in ipairs(char:GetDescendants()) do
-              pcall(function()
-                d.AssemblyLinearVelocity = Vector3.zero
-                d.AssemblyAngularVelocity = Vector3.zero
-              end)
-            end
-          end
-        end)
-        pcall(function() hrp.CFrame = dropSpotCFrame() end)
-        zeroMotion(hrp)
-        if fell then say("Drop hold: re-pinned after fall") end
+        if fell then say("Drop hold: glided back after fall") end
       end
     end
     pcall(function() hrp.Anchored = true end)
@@ -2942,6 +2965,14 @@ local function dropSpamRandom(myToken)
       expectedTotal = expectedTotal - 1
       firedTotal[itemName] = (firedTotal[itemName] or 0) + 1
       misses[itemName] = 0
+      -- crash guard: every dropped unit spawns a physical tool in one pile;
+      -- hammering them out back-to-back overloads physics and kills the
+      -- client, so breathe after each unit + a longer settle every 25.
+      if Flags.MultiDrop then task.wait(0.15) else task.wait(0.35) end
+      if units % 25 == 0 then
+        say("Drop breather at " .. units .. " - letting the pile settle")
+        task.wait(2.5)
+      end
     elseif res == "stuck" then
       misses[itemName] = (misses[itemName] or 0) + 1
       if misses[itemName] >= 4 then
