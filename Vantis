@@ -1638,8 +1638,25 @@ local function findInventoryGui()
     return shown
   end
   local function scoreInvFrame(f)
-    if not frameShown(f) then return -1000 end
+    -- visibility is only a MILD bonus: a closed live bag reads hidden, and
+    -- nuking hidden frames hands every click to a dead visible copy (the
+    -- toggle then can't move it, the script falls through to bag KEYS, and
+    -- on mobile those flip the game into PC UI mode). Bin/Driver exclusion
+    -- is what actually kills dead copies.
     local score = 0
+    pcall(function()
+      local cur = f
+      local vis = true
+      while cur do
+        local cls = cur.ClassName
+        if cls == "PlayerGui" or cls == "DataModel" then break end
+        if cls == "ScreenGui" then
+          if cur.Enabled == false then vis = false break end
+        elseif cur.Visible == false then vis = false break end
+        cur = cur.Parent
+      end
+      if vis then score = score + 10 end
+    end)
     pcall(function()
       local cur = f.Parent
       while cur do
@@ -1853,6 +1870,14 @@ end
 -- those are Roblox's zoom keys, pressing I visibly zooms the camera in.
 -- never throws.
 local function pressBagKeys()
+  -- mobile guard: sending key events on a touch-only device flips some
+  -- games into PC UI mode. no keyboard = don't send keys.
+  local hasKb = false
+  pcall(function()
+    local uis = game:GetService("UserInputService")
+    if uis then hasKb = uis.KeyboardEnabled end
+  end)
+  if not hasKb then return false end
   for _, kc in ipairs({Enum.KeyCode.B, Enum.KeyCode.Tab, Enum.KeyCode.M}) do
     pcall(function() keyDown(kc) end)
     task.wait(0.08)
@@ -2603,6 +2628,8 @@ local function waitDropButtonForSlot(guiSlot, timeout)
   timeout = timeout or 1
   local t0 = tick()
   while true do
+    holdDropSpot() -- the poll lasts ~2s with no freeze otherwise: the rig
+    -- drifts/falls mid-poll and the flight looks broken.
     local f = getInvFrame()
     local b = findDropButtonForSlot(guiSlot, f, nil)
     if b then return b end
@@ -4386,7 +4413,10 @@ if FALLBACK then
       overlay.Parent = base
       local frame = Instance.new("Frame")
       frame.Name = "InventoryFrame"
-      frame.Visible = true
+      -- starts CLOSED like a real session: proves the scorer still picks
+      -- the live frame over the visible dead copy, and the open path
+      -- recovers from here.
+      frame.Visible = false
       frame.Parent = overlay
       local itemFrameA = Instance.new("Frame")
       itemFrameA.Name = "ItemFrame"
