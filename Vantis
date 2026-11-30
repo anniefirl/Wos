@@ -1497,6 +1497,20 @@ local function collectInstant(myToken)
   end
   setStatus("Status: burst - firing " .. #targets .. " chests...")
   say("Instant burst: firing " .. #targets .. " chests back-to-back")
+  -- teleport hardening: unanchor + noclip + stand so the ride isn't
+  -- silently eaten (seated/anchored rig = POV-only + server pull-back).
+  -- never throws. one announce so a dead ride isn't silent.
+  pcall(function()
+    local hum = getHumanoid()
+    if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
+  end)
+  pcall(function()
+    local hrp0 = chestHRP()
+    if hrp0 then hrp0.Anchored = false end
+  end)
+  pcall(function() anchorChar(false) end)
+  setNoclip(true)
+  say("Burst teleport: moving to each chest (" .. #targets .. " stops)...")
   for _, e in ipairs(targets) do
     if cancelled(myToken) then setStatus("Status: stopped") return 0 end
     local hrp = chestHRP()
@@ -1507,7 +1521,25 @@ local function collectInstant(myToken)
     end
     holdPrompt(e.prompt)
     tryRemoteFallback(e.model, e.num, 1)
-    task.wait(0.15)
+    task.wait(0.5)
+    -- verify the teleport stuck: read back after the beat so a server
+    -- pull-back fails loudly instead of firing prompts from far away.
+    pcall(function()
+      local h2 = chestHRP()
+      if h2 and h2.Position and e.part and e.part.Position then
+        local dx = h2.Position.X - e.part.Position.X
+        local dy = h2.Position.Y - (e.part.Position.Y + 3)
+        local dz = h2.Position.Z - e.part.Position.Z
+        local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > 25 then
+          say("Teleport didn't stick at chest " .. e.num .. " (" .. math.floor(d) .. " studs off) - server pulled back, firing anyway")
+          -- one instant re-pin before giving up on this stop.
+          pcall(function()
+            h2.CFrame = CFrame.new(e.part.Position.X, e.part.Position.Y + 3, e.part.Position.Z)
+          end)
+        end
+      end
+    end)
   end
   if cancelled(myToken) then setStatus("Status: stopped") return 0 end
   task.wait(1.5)
@@ -2047,8 +2079,10 @@ end
 -- big teleport set accept the continuous tween; if the ride itself is
 -- rejected, arrival fails and drops run wherever the server keeps the rig.
 -- never throws.
-local DropSpotX, DropSpotY, DropSpotZ = 298, 17, 207
-local DROP_PITCH_DEG = 50
+local DropSpotX, DropSpotY, DropSpotZ = 285.638, 21.081, 194.147
+local DropSpotAng = {-37.16, -174.97} -- pitch, yaw deg (copy-spot 2026-11-30)
+-- Cairo teleporter spot (copy-spot 2026-11-30, yaw 171.09, level).
+local CairoSpot = {x = -4644.431, y = 14.003, z = -689.372, ry = 171.09}
 
 local function zeroMotion(hrp)
   pcall(function()
@@ -2082,7 +2116,7 @@ local function glideToDropSpot()
   local dest = nil
   pcall(function()
     dest = CFrame.new(DropSpotX, DropSpotY, DropSpotZ)
-      * CFrame.Angles(math.rad(-DROP_PITCH_DEG), 0, 0)
+      * CFrame.Angles(math.rad(DropSpotAng[1]), math.rad(DropSpotAng[2]), 0)
   end)
   if dest == nil then
     Flags.DropSpotHeld = false
@@ -3715,7 +3749,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.0", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.3", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -3791,7 +3825,12 @@ local function dDropOne(itemName, myToken)
     task.wait(0.5)
   end
   if cancelledDrop(myToken) then return "stopped" end
-  local dropBtn = findDropButtonIn(frame)
+  -- re-resolve the frame after the slot press: the game may rebuild the
+  -- list on select, so the pre-press frame handle can already be stale.
+  invFrameCache = nil
+  frame = getInvFrame()
+  local dropBtn = nil
+  pcall(function() if frame then dropBtn = findDropButtonIn(frame) end end)
   if dropBtn == nil then
     say("Drop: no Drop button for " .. itemName)
     return "stuck"
@@ -3800,6 +3839,9 @@ local function dDropOne(itemName, myToken)
   clickGui(dropBtn)
   task.wait(0.5)
   -- one popup check across every known shape, then verify the count moved.
+  -- clear the frame cache first: counts live in a rebuilt list in-game, so
+  -- verifying against the pre-press snapshot reads the frozen old number.
+  invFrameCache = nil
   local frameC = getInvFrame()
   local confirmBtn = DropDiag.popupConfirm()
   if not confirmBtn then confirmBtn = findConfirmButton(nil, frameC, nil) end
@@ -3809,15 +3851,26 @@ local function dDropOne(itemName, myToken)
     clickGui(confirmBtn)
     task.wait(0.5)
   end
+  invFrameCache = nil
   if dDropCount(itemName) < before then
     say("Dropped " .. itemName)
+    invFrameCache = nil
     return "fired"
   end
   if cancelledDrop(myToken) then return "stopped" end
   -- one full retry before condemning the name.
   say("Drop: no movement - retrying " .. itemName .. " once")
-  clickGui(dropBtn)
+  invFrameCache = nil
+  local frameRb = getInvFrame()
+  if frameRb then
+    local rb = nil
+    pcall(function() rb = findDropButtonIn(frameRb) end)
+    if rb then clickGui(rb) else clickGui(dropBtn) end
+  else
+    clickGui(dropBtn)
+  end
   task.wait(0.5)
+  invFrameCache = nil
   local frameR = getInvFrame()
   local confirm2 = DropDiag.popupConfirm()
   if not confirm2 then confirm2 = findConfirmButton(nil, frameR, nil) end
@@ -3826,16 +3879,23 @@ local function dDropOne(itemName, myToken)
     clickGui(confirm2)
     task.wait(0.5)
   end
+  invFrameCache = nil
   if dDropCount(itemName) < before then
     say("Dropped " .. itemName .. " (retry)")
+    invFrameCache = nil
     return "fired"
   end
+  invFrameCache = nil
   return "stuck"
 end
 
 local function dDropPass(myToken)
-  -- one full pass: random verified units until a fresh list reads empty.
-  -- returns units dropped. never throws.
+  -- one full pass: ride to your spot, then random verified units until a
+  -- fresh list reads empty. teleport only, no freeze: drops keep working
+  -- in place if the server rejects the ride. never throws.
+  if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
+  say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
+  pcall(function() glideToDropSpot() end)
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   openInventory()
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
@@ -3860,13 +3920,23 @@ local function dDropPass(myToken)
       end
     end
     if #present == 0 then
+      invFrameCache = nil
       refreshInventory()
       if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+      invFrameCache = nil
       if not dDropWork() then
-        setStatus("Status: drop done - arrows/fruit at 0")
-        say("Drop pass done: " .. units .. " dropped")
-        return units
+        -- second fresh rebuild before calling it empty: one rebuild can
+        -- still show ghosts on a laggy server.
+        refreshInventory()
+        if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+        invFrameCache = nil
+        if not dDropWork() then
+          setStatus("Status: drop done - arrows/fruit at 0")
+          say("Drop pass done: " .. units .. " dropped")
+          return units
+        end
       end
+      invFrameCache = nil
     else
       local itemName = present[1]
       pcall(function() itemName = present[math.random(1, #present)] end)
@@ -3876,6 +3946,17 @@ local function dDropPass(myToken)
       if res == "fired" then
         units = units + 1
         misses[itemName] = 0
+        -- inventory actually updates now: the game rebuilds its list on
+        -- close+reopen, so batched rebuilds every 3 units keep the counts
+        -- live (no rebuild = frozen ghost counts). always drop the frame
+        -- cache so the next scan reads fresh.
+        invFrameCache = nil
+        if units % 3 == 0 then
+          say("Drop: refreshing bag (" .. units .. " dropped)...")
+          refreshInventory()
+          if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+          invFrameCache = nil
+        end
         task.wait(0.5)
         if units % 25 == 0 then
           say("Drop breather at " .. units .. " - letting the pile settle")
@@ -3883,10 +3964,13 @@ local function dDropPass(myToken)
         end
       elseif res == "stuck" then
         misses[itemName] = (misses[itemName] or 0) + 1
+        invFrameCache = nil
         if misses[itemName] >= 3 then
           dropDead[itemName] = tick()
           say("Skipping " .. itemName .. " - no Drop after 3 tries (ghost, you hold none)")
         end
+      else
+        invFrameCache = nil
       end
     end
   end
@@ -3961,7 +4045,23 @@ ChestTab:AddButton({
 
 local DropsTab = Window:AddTab("Drops", "package")
 
-DropsTab:AddLabel("GUI clicks only - no travel, no freeze, 500ms per press", "package")
+DropsTab:AddLabel("Rides to your spot (285.6, 21.1, 194.1), then GUI clicks, 500ms per press", "package")
+
+DropsTab:AddButton({
+  Title    = "Go To Drop Spot",
+  Subtitle = "Teleport to 285.6, 21.1, 194.1 without dropping",
+  Icon     = "navigation",
+  Text     = "Go Spot",
+  Callback = function()
+    task.spawn(function()
+      say("Going to drop spot...")
+      local ok = false
+      pcall(function() ok = glideToDropSpot() end)
+      if ok then say("At drop spot")
+      else say("Spot ride rejected - dropping where you stand") end
+    end)
+  end,
+})
 
 UI.dropToggle = DropsTab:AddToggle({
   Title    = "Auto Drop",
@@ -4017,6 +4117,70 @@ DropsTab:AddButton({
   Callback = function()
     task.spawn(function()
       scanGameGui()
+    end)
+  end,
+})
+
+local TravelTab = Window:AddTab("Travel", "map")
+
+TravelTab:AddLabel("Cairo teleporter (-4644.4, 14.0, -689.4)", "map-pin")
+
+TravelTab:AddButton({
+  Title    = "Go Cairo",
+  Subtitle = "Teleport to Cairo (-4644.4, 14.0, -689.4)",
+  Icon     = "map-pin",
+  Text     = "Cairo",
+  Callback = function()
+    task.spawn(function()
+      say("Teleporting to Cairo (-4644.4, 14.0, -689.4)...")
+      local hrp = chestHRP()
+      if hrp == nil then
+        say("Cairo: no character yet")
+        return
+      end
+      pcall(function()
+        local hum = getHumanoid()
+        if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
+      end)
+      task.wait(0.1)
+      pcall(function() hrp.Anchored = false end)
+      pcall(function() anchorChar(false) end)
+      setNoclip(true)
+      local dest = nil
+      pcall(function()
+        dest = CFrame.new(CairoSpot.x, CairoSpot.y, CairoSpot.z)
+          * CFrame.Angles(0, math.rad(CairoSpot.ry), 0)
+      end)
+      if dest == nil then
+        say("Cairo: bad CFrame")
+        return
+      end
+      pcall(function() hrp.CFrame = dest end)
+      task.wait(1.0)
+      local ok = false
+      pcall(function()
+        if hrp.Position ~= nil then
+          local dx = hrp.Position.X - CairoSpot.x
+          local dy = hrp.Position.Y - CairoSpot.y
+          local dz = hrp.Position.Z - CairoSpot.z
+          ok = math.sqrt(dx * dx + dy * dy + dz * dz) <= 25
+        end
+      end)
+      if not ok then
+        say("Cairo ride didn't stick - retrying once...")
+        pcall(function() hrp.CFrame = dest end)
+        task.wait(1.0)
+        pcall(function()
+          if hrp.Position ~= nil then
+            local dx = hrp.Position.X - CairoSpot.x
+            local dy = hrp.Position.Y - CairoSpot.y
+            local dz = hrp.Position.Z - CairoSpot.z
+            ok = math.sqrt(dx * dx + dy * dy + dz * dz) <= 25
+          end
+        end)
+      end
+      if ok then say("At Cairo")
+      else say("Cairo ride rejected by server - move closer manually, then retry") end
     end)
   end,
 })
