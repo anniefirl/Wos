@@ -80,7 +80,7 @@ local floatPos = "Above" -- "Above" | "Behind" | "Below"
 local SKILL_LIST = {"M1", "M2", "E", "R", "G", "C", "X", "V"}
 
 local Flags = { Drop = false, NpcFarm = false, Combo = false, NoV = false,
-  MultiDrop = false, DropSpotHeld = false,
+  MultiDrop = false, DropSpotHeld = false, HideLogs = false,
   DropsLoaded = false, NpcHeight = 5, FarmMethod = "Instant",
   Skills = { M1 = true, M2 = true, E = true, R = true,
     G = true, C = true, X = true, V = true } }
@@ -1776,6 +1776,12 @@ end
 -- locals (200-local cap).
 UI.hudSay = function(msg)
   pcall(function()
+    -- Hide Logs toggle: keep the box off and skip writes while hidden.
+    if Flags.HideLogs then
+      if UI.hudGui ~= nil then UI.hudGui.Enabled = false end
+      return
+    end
+    if UI.hudGui ~= nil then UI.hudGui.Enabled = true end
     if UI.hud == nil then
       local pg = getPlayerGui()
       if not pg then return end
@@ -2096,12 +2102,24 @@ local function zeroMotion(hrp)
 end
 
 -- hop to the drop spot: seat-stand, noclip + PlatformStand on, unanchored,
--- zeroed, then a TWEEN ride to the pitched spot (~150 studs/s). arrival
--- verifies within 8 studs after a full second (a rejected ride only shows
--- once the server's correction arrives). never throws.
+-- zeroed, then a TWEEN ride to your copy-spot CFrame (~150 studs/s).
+-- arrival verifies within 8 studs after a full second, then NORMAL
+-- standing physics are restored (the fall-through-the-floor fix: the old
+-- path leaked noclip + unanchored out of the ride). drops continue in
+-- place if the server rejects the ride. never throws.
 local function glideToDropSpot()
   local hrp = chestHRP()
   if not hrp then return false end
+  -- landing restore: the ride below runs unanchored + noclipped, which is
+  -- exactly "falls off the map" if it leaks out (no collisions + no
+  -- support = straight through the floor). every exit below restores
+  -- normal standing physics, so you always end standing somewhere.
+  local function restoreStand()
+    pcall(function() hrp.Anchored = false end)
+    anchorChar(false)
+    setDropPlatform(false)
+    setNoclip(false)
+  end
   pcall(function()
     local hum = getHumanoid()
     if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
@@ -2120,6 +2138,7 @@ local function glideToDropSpot()
   end)
   if dest == nil then
     Flags.DropSpotHeld = false
+    restoreStand()
     return false
   end
   -- never hang the button silently: a far spot means a minute-long ride
@@ -2135,6 +2154,7 @@ local function glideToDropSpot()
   say("Riding to drop spot (" .. math.floor(dist) .. " studs)...")
   if dist > 900 then
     Flags.DropSpotHeld = false
+    restoreStand()
     say("Drop spot too far - dropping where you stand")
     return false
   end
@@ -2163,7 +2183,10 @@ local function glideToDropSpot()
     end
   end)
   local arrived = d ~= nil and d <= 8
-  Flags.DropSpotHeld = arrived
+  Flags.DropSpotHeld = false
+  restoreStand()
+  if arrived then say("At drop spot - standing")
+  else say("Spot ride rejected - dropping where you stand") end
   return arrived
 end
 
@@ -3749,7 +3772,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.3", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.5", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4153,6 +4176,7 @@ TravelTab:AddButton({
       end)
       if dest == nil then
         say("Cairo: bad CFrame")
+        setNoclip(false)
         return
       end
       pcall(function() hrp.CFrame = dest end)
@@ -4179,9 +4203,55 @@ TravelTab:AddButton({
           end
         end)
       end
+      -- landing restore (same as the drop spot): never leave the ride
+      -- unanchored + noclipped, or it's straight through the floor.
+      pcall(function() hrp.Anchored = false end)
+      pcall(function() anchorChar(false) end)
+      setNoclip(false)
       if ok then say("At Cairo")
       else say("Cairo ride rejected by server - move closer manually, then retry") end
     end)
+  end,
+})
+
+TravelTab:AddToggle({
+  Title    = "Hide Logs",
+  Subtitle = "Hides the on-screen log box",
+  Icon     = "eye-off",
+  Default  = false,
+  Callback = function(state)
+    Flags.HideLogs = state
+    pcall(function()
+      if UI.hudGui ~= nil then UI.hudGui.Enabled = not state end
+    end)
+    say("Logs " .. (state and "hidden" or "shown"))
+  end,
+})
+
+TravelTab:AddButton({
+  Title    = "Unload Serene",
+  Subtitle = "Stops everything and closes the window",
+  Icon     = "power",
+  Text     = "Unload",
+  Callback = function()
+    Flags.Drop = false
+    Flags.Auto = false
+    Flags.NpcFarm = false
+    sweepToken = sweepToken + 1
+    dropToken = dropToken + 1
+    followToken = followToken + 1
+    -- hand physics back before the window goes away.
+    pcall(function() unfreezeNow() end)
+    pcall(function() setFloat(false) end)
+    pcall(function() setNoclip(false) end)
+    pcall(function()
+      if UI.hudGui ~= nil then UI.hudGui:Destroy() end
+    end)
+    UI.hudGui = nil
+    UI.hud = nil
+    UI.hudLines = nil
+    print("Serene unloaded")
+    pcall(function() Window:Destroy() end)
   end,
 })
 if FALLBACK then
