@@ -2037,11 +2037,11 @@ local function refreshInventory()
   return ok
 end
 
--- Drop travel: single CFrame set, same as the Teleport tab - NO velocity
--- flight. the Heartbeat steering desynced (client showed floating while the
--- server kept the rig on the floor), so it is gone. if the server rejects
--- the set, arrival fails and the caller anchors where the character
--- actually stands - drops work from anywhere. never throws.
+-- Drop travel: TWEEN the rig to the pitched spot (~150 studs/s, same ride
+-- the farm uses), then the caller freezes it there. servers that reject one
+-- big teleport set accept the continuous tween; if the ride itself is
+-- rejected, arrival fails and drops run wherever the server keeps the rig.
+-- never throws.
 local DropSpotX, DropSpotY, DropSpotZ = 298, 17, 207
 local DROP_PITCH_DEG = 50
 
@@ -2057,8 +2057,9 @@ local function zeroMotion(hrp)
 end
 
 -- hop to the drop spot: seat-stand, noclip + PlatformStand on, unanchored,
--- zeroed, then ONE CFrame set (same as the Teleport tab). arrival verifies
--- within 8 studs. never throws.
+-- zeroed, then a TWEEN ride to the pitched spot (~150 studs/s). arrival
+-- verifies within 8 studs after a full second (a rejected ride only shows
+-- once the server's correction arrives). never throws.
 local function glideToDropSpot()
   local hrp = chestHRP()
   if not hrp then return false end
@@ -2072,23 +2073,38 @@ local function glideToDropSpot()
   pcall(function() hrp.Anchored = false end)
   anchorChar(false)
   zeroMotion(hrp)
-  -- one set, no flight. rejected sets fail arrival below and drop in place.
-  local ok = false
+  -- pitched destination (50deg tilt, same as before).
+  local dest = nil
   pcall(function()
-    hrp.CFrame = CFrame.new(DropSpotX, DropSpotY, DropSpotZ)
-    ok = true
+    dest = CFrame.new(DropSpotX, DropSpotY, DropSpotZ)
+      * CFrame.Angles(math.rad(-DROP_PITCH_DEG), 0, 0)
   end)
-  if not ok then
+  if dest == nil then
     Flags.DropSpotHeld = false
     return false
   end
-  -- full second before reading back: a rejected set only shows once the
-  -- server's correction arrives. reading at 0.3s verified the local lie.
-  task.wait(1.0)
-  -- 50-degree tilt via Orientation (a plain Vector3 write, not CFrame).
+  local tweened = false
   pcall(function()
-    hrp.Orientation = Vector3.new(-DROP_PITCH_DEG, 0, 0)
+    if TweenService ~= nil and TweenService.Create ~= nil then
+      local dist = 0
+      pcall(function()
+        local a = dest.Position
+        local b = hrp.CFrame.Position
+        local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+      end)
+      local t = math.max(dist / 150, 0.1)
+      activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = dest})
+      activeTween:Play()
+      task.wait(t + 0.1)
+      activeTween = nil
+      tweened = true
+    end
   end)
+  if not tweened then
+    pcall(function() hrp.CFrame = dest end)
+  end
+  task.wait(1.0)
   local d = nil
   pcall(function()
     if hrp.Position ~= nil then
@@ -2143,14 +2159,23 @@ end
 -- so a server pull never turns into a fall.
 local lastPinTime = 0
 
--- drops happen wherever the player already stands: no travel, no anchor,
--- no PlatformStand. (the old fly-then-anchor desynced and fell; GUI drops
--- don't care about position, so the rig is simply left alone.) returns the
--- root for the nil-check. never throws.
+-- drops ride the tween to the spot, then FREEZE: anchor the whole rig +
+-- PlatformStand so the hover holds while the GUI drops run. a rejected ride
+-- drops wherever the server keeps the rig (DropSpotHeld stays false, the
+-- loop's hold calls stay no-ops). every dropSpamRandom exit unfreezes via
+-- the call sites. returns the root for the nil-check. never throws.
 local function freezeAtDropSpot()
   local hrp = chestHRP()
   if not hrp then return nil end
+  if glideToDropSpot() then
+    holdDropSpot()
+    say("At drop spot - frozen, dropping now")
+    local h = chestHRP()
+    if h then return h end
+    return hrp
+  end
   Flags.DropSpotHeld = false
+  say("Spot ride rejected - dropping where you stand")
   return hrp
 end
 
@@ -2773,6 +2798,18 @@ function DropDiag.popupConfirm()
   end
   return nil
 end
+-- verify a confirm press actually dropped a unit: recount after a beat and
+-- only report success on proof (a blind "fired" is how "Conform pressed"
+-- reads with nothing dropped). never throws.
+function DropDiag.verifyDrop(itemName, before, waitSecs)
+  local ok = false
+  pcall(function()
+    task.wait(waitSecs or 0.25)
+    local s, c = findItemSlot(itemName)
+    if s == nil or (c or 1) < before then ok = true end
+  end)
+  return ok
+end
 function DropDiag.report()
   local lines = {}
   local function dlog(m) lines[#lines + 1] = m; say(m) end
@@ -3112,8 +3149,10 @@ local function dropUnitOnce(itemName, myToken)
   if preConfirm then
     clickGui(preConfirm)
     say("Conform pressed for " .. itemName)
-    task.wait(wSettle)
-    return "fired"
+    if DropDiag.verifyDrop(itemName, before, 0.25) then
+      return "fired"
+    end
+    say("Old popup didn't drop it - continuing to Drop")
   end
   -- fast path first (same snapshot), then a ~1s poll: on a busy server the
   -- Drop button lags a beat behind selection, and one fixed 0.08s wait used
@@ -3147,8 +3186,9 @@ local function dropUnitOnce(itemName, myToken)
       if bkConfirm then
         clickGui(bkConfirm)
         say("Conform pressed for " .. itemName .. " (backspace)")
-        task.wait(wSettle)
-        return "fired"
+        if DropDiag.verifyDrop(itemName, before, 0.25) then
+          return "fired"
+        end
       end
       return "stuck"
     end
@@ -3205,8 +3245,20 @@ local function dropUnitOnce(itemName, myToken)
   if confirmBtn then
     clickGui(confirmBtn)
     say("Conform pressed for " .. itemName)
-    task.wait(wSettle)
-    return "fired"
+    if DropDiag.verifyDrop(itemName, before, fast and 0.12 or 0.25) then
+      return "fired"
+    end
+    -- too-fast click eaten by a busy server: one slower second press.
+    say("Conform didn't land - pressing again, slower")
+    task.wait(0.15)
+    clickGui(confirmBtn)
+    task.wait(fast and 0.15 or 0.35)
+    local s2, c2 = findItemSlot(itemName)
+    if s2 == nil or (c2 or 1) < before then
+      say("Dropped " .. itemName .. " (confirm 2nd press)")
+      return "fired"
+    end
+    say("Conform press didn't land for " .. itemName)
   end
   if droppedFast then
     say("Dropped " .. itemName .. " (no confirm)")
@@ -3238,8 +3290,9 @@ local function dropUnitOnce(itemName, myToken)
     if kb then
       clickGui(kb)
       say("Conform pressed for " .. itemName .. " (key)")
-      task.wait(wSettle)
-      return "fired"
+      if DropDiag.verifyDrop(itemName, before, 0.25) then
+        return "fired"
+      end
     end
     local s, c = findItemSlot(itemName)
     if s == nil or (c or 1) < before then
@@ -3645,7 +3698,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v2.4", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v2.6", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Pick a tab to begin.", Duration = 3 })
 
 local MainTab = Window:AddTab("Main", "home")
@@ -4082,6 +4135,7 @@ UI.dropToggle = DropsTab:AddToggle({
         while Flags.Drop and not cancelledDrop(myToken) do
           if dropHasWork() then
             dropSpamRandom(myToken)
+            unfreezeNow()
           elseif not bagPrimed or getInvFrame() == nil then
             -- priming failed or the frame is gone (destroyed while shut):
             -- one open attempt, then work if it revealed anything.
@@ -4090,6 +4144,7 @@ UI.dropToggle = DropsTab:AddToggle({
             setBagOpen(true)
             if Flags.Drop and not cancelledDrop(myToken) and dropHasWork() then
               dropSpamRandom(myToken)
+              unfreezeNow()
             else
               setStatus("Status: drop idle - nothing to drop")
             end
@@ -4131,6 +4186,7 @@ DropsTab:AddButton({
     say("Drop spam started (random order)")
     task.spawn(function()
       local emptied = dropSpamRandom(myToken)
+      unfreezeNow()
       say("Drop All done: " .. emptied .. " dropped (spam)")
     end)
   end,
@@ -4601,6 +4657,7 @@ if FALLBACK then
       makeDemoSlot(cat.listB, "DecoyArrow", 5)
       print("Demo: 3-item inventory placed (stand-ins).")
       dropSpamRandom(nil)
+      unfreezeNow()
       say("Drop demo: all stacks to 0 (pass done)")
       -- teleport demo: proves the Teleport tab path moves the character.
       do
