@@ -2612,6 +2612,154 @@ local function waitDropButtonForSlot(guiSlot, timeout)
   end
 end
 
+-- drop diagnostics + hidden-button fallback, grouped in ONE table: the main
+-- chunk is near Lua's 200-local cap, so no extra locals are declared here.
+-- never throws.
+local DropDiag = {}
+function DropDiag.instPath(inst)
+  local parts = {}
+  pcall(function()
+    local cur = inst
+    local guard = 0
+    while cur ~= nil and guard < 24 do
+      local nm = "?"
+      pcall(function() nm = tostring(cur.Name) end)
+      table.insert(parts, 1, nm)
+      local cls = ""
+      pcall(function() cls = tostring(cur.ClassName) end)
+      if cls == "PlayerGui" or cls == "DataModel" then break end
+      local nx = nil
+      pcall(function() nx = cur.Parent end)
+      cur = nx
+      guard = guard + 1
+    end
+  end)
+  return table.concat(parts, ".")
+end
+function DropDiag.buttonInNoVis(container)
+  if not container then return nil end
+  for _, nm in ipairs({"DropButton", "Drop", "DropItem", "DropAll", "Discard", "Delete", "Trash", "Toss"}) do
+    local b = nil
+    pcall(function() b = container:FindFirstChild(nm, true) end)
+    if b then
+      local cls = nil
+      pcall(function() cls = b.ClassName end)
+      if cls == "TextButton" or cls == "ImageButton" then return b end
+    end
+  end
+  local all = nil
+  pcall(function() all = container:GetDescendants() end)
+  if all then
+    for _, d in ipairs(all) do
+      if d.ClassName == "TextButton" or d.ClassName == "ImageButton" then
+        if buttonMatches(d, {"drop", "discard", "toss", "trash"}) then return d end
+      end
+    end
+  end
+  return nil
+end
+function DropDiag.hiddenButtonForSlot(slot)
+  if not slot then return nil end
+  local cur = nil
+  pcall(function() cur = slot.Parent end)
+  local guard = 0
+  while cur ~= nil and guard < 12 do
+    local cls = nil
+    pcall(function() cls = cur.ClassName end)
+    if cls == "PlayerGui" or cls == "DataModel" then break end
+    local b = DropDiag.buttonInNoVis(cur)
+    if b then return b end
+    pcall(function() cur = cur.Parent end)
+    guard = guard + 1
+  end
+  return nil
+end
+function DropDiag.report()
+  local frame = getInvFrame()
+  say("Diag: frame = " .. (frame and DropDiag.instPath(frame) or "NONE"))
+  if not frame then return end
+  local shown = "?"
+  pcall(function()
+    shown = tostring(frame.Visible)
+    local cur = frame.Parent
+    local guard = 0
+    while cur and guard < 12 do
+      local cls = cur.ClassName
+      if cls == "PlayerGui" or cls == "DataModel" then break end
+      if cls == "ScreenGui" then shown = shown .. "/gui:" .. tostring(cur.Enabled)
+      elseif cur.Visible == false then shown = shown .. "/HIDDEN:" .. tostring(cur.Name) end
+      cur = cur.Parent
+      guard = guard + 1
+    end
+  end)
+  say("Diag: frame visible chain = " .. shown)
+  local s, c = nil, nil
+  local hitName = nil
+  for _, itemName in ipairs(DropOrder) do
+    local fs, fc = findItemSlot(itemName)
+    if fs then
+      s, c, hitName = fs, fc, itemName
+      break
+    end
+  end
+  if not s then
+    say("Diag: no DropOrder slot found in this frame")
+  else
+    say("Diag: slot '" .. hitName .. "' x" .. (c or 1) .. " [" .. tostring(s.ClassName) .. "] at " .. DropDiag.instPath(s))
+    -- dump the slot's category container: every child with class/vis/text.
+    local cur = nil
+    pcall(function() cur = s.Parent end)
+    local guard = 0
+    local dumped = false
+    while cur ~= nil and guard < 12 and not dumped do
+      local cls = nil
+      pcall(function() cls = cur.ClassName end)
+      if cls == "PlayerGui" or cls == "DataModel" then break end
+      if DropDiag.buttonInNoVis(cur) then
+        say("Diag: category container = " .. DropDiag.instPath(cur))
+        local all = nil
+        pcall(function() all = cur:GetDescendants() end)
+        if all then
+          for i, d in ipairs(all) do
+            if i > 40 then say("Diag: ... (truncated)") break end
+            local vis = "?"
+            pcall(function() vis = tostring(d.Visible) end)
+            local txt = ""
+            pcall(function()
+              local t = d.Text
+              if t then txt = " text=" .. tostring(t):sub(1, 40) end
+            end)
+            say("Diag: " .. tostring(d.ClassName) .. " '" .. tostring(d.Name) .. "' vis=" .. vis .. txt)
+          end
+        end
+        dumped = true
+      end
+      pcall(function() cur = cur.Parent end)
+      guard = guard + 1
+    end
+    if not dumped then say("Diag: no container with a Drop button above the slot") end
+  end
+  -- bag-wide sweep: every drop-named node with its path + visibility.
+  do
+    local pg = getPlayerGui()
+    if pg then
+      local all = nil
+      pcall(function() all = pg:GetDescendants() end)
+      if all then
+        for _, d in ipairs(all) do
+          local nm = ""
+          pcall(function() nm = string.lower(tostring(d.Name)) end)
+          if string.find(nm, "drop", 1, true) then
+            local vis = "?"
+            pcall(function() vis = tostring(d.Visible) end)
+            say("Diag: drop-named: " .. tostring(d.ClassName) .. " '" .. tostring(d.Name) .. "' vis=" .. vis .. " at " .. DropDiag.instPath(d))
+          end
+        end
+      end
+    end
+  end
+end
+
 -- true when the button (and its parents) are actually shown
 btnUsable = function(b)
   local ok = true
@@ -2878,6 +3026,20 @@ local function dropUnitOnce(itemName, myToken)
     dropBtn = waitDropButtonForSlot(guiSlot, 0.8)
     if not dropBtn then
       say("No Drop button for " .. itemName .. " after taps")
+      -- last resort: same-category button that reads hidden (some games
+      -- hide it while keeping its connections live). press + recount.
+      local hid = DropDiag.hiddenButtonForSlot(guiSlot)
+      if hid then
+        clickGui(hid)
+        say("Drop pressed for " .. itemName .. " (hidden button)")
+        task.wait(wSettle)
+        local hs, hc = findItemSlot(itemName)
+        if hs == nil or (hc or 1) < before then
+          say("Dropped " .. itemName .. " (hidden button, no confirm)")
+          task.wait(wSettle)
+          return "fired"
+        end
+      end
       -- keyboard path: Backspace drops the selected slot with no button.
       -- if a confirm pops from it, press it and count the unit.
       pressBackspace()
@@ -3254,6 +3416,7 @@ local function scanGameGui()
   local who = "?"
   pcall(function() if LP then who = tostring(LP.Name) end end)
   say("Scan: PlayerGui of " .. who)
+  DropDiag.report()
   local pg = getPlayerGui()
   if not pg then
     say("Scan: no PlayerGui found")
