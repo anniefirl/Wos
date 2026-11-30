@@ -1932,7 +1932,7 @@ local function pressBagKeys()
   if not hasKb then return false end
   for _, kc in ipairs({Enum.KeyCode.B, Enum.KeyCode.Tab, Enum.KeyCode.M}) do
     pcall(function() keyDown(kc) end)
-    task.wait(0.08)
+    task.wait(0.5)
     pcall(function() keyUp(kc) end)
     local g = getInvFrame()
     if g ~= nil then
@@ -1964,14 +1964,14 @@ local function setBagOpen(open)
   local toggle = getInvToggle()
   if toggle ~= nil then
     clickGui(toggle)
-    task.wait(0.15)
+    task.wait(0.5)
     invFrameCache = nil
     if isOpen() == open then
       say("Bag " .. (open and "opened" or "closed") .. " (button)")
       return true
     end
     if vuClick(toggle) then
-      task.wait(0.2)
+      task.wait(0.5)
       invFrameCache = nil
       if isOpen() == open then
         say("Bag " .. (open and "opened" or "closed") .. " (real click)")
@@ -1991,7 +1991,7 @@ local function setBagOpen(open)
   local gui = getInvFrame()
   if gui ~= nil then
     setGuiOpen(gui, open)
-    task.wait(0.1)
+    task.wait(0.5)
     invFrameCache = nil
   end
   return isOpen() == open
@@ -2013,7 +2013,7 @@ local function openInventory()
     end
     invFrameCache = nil
     invToggleCacheAt = 0 -- force a fresh button scan on the next attempt
-    task.wait(0.15)
+    task.wait(0.5)
   end
   -- last resort: force Visible even if the game disagrees, then continue.
   local gui = getInvFrame()
@@ -2023,7 +2023,7 @@ local function openInventory()
     return false
   end
   setGuiOpen(gui, true)
-  task.wait(0.1)
+  task.wait(0.5)
   setStatus("Status: inventory may still be closed - continuing anyway")
   say("Inventory would not open - continuing anyway")
   return true
@@ -2687,7 +2687,7 @@ local function waitDropButtonForSlot(guiSlot, timeout)
     if b then return b end
     local now = tick()
     if now - t0 >= timeout then return nil end
-    task.wait(0.08)
+    task.wait(0.5)
   end
 end
 
@@ -2818,7 +2818,7 @@ end
 function DropDiag.verifyDrop(itemName, before, waitSecs)
   local ok = false
   pcall(function()
-    task.wait(waitSecs or 0.25)
+    task.wait(waitSecs or 0.5)
     local s, c = findItemSlot(itemName)
     if s == nil or (c or 1) < before then ok = true end
   end)
@@ -3093,7 +3093,7 @@ local function pressBackspace()
   pcall(function() code = Enum.KeyCode.Backspace end)
   if code == nil then return false end
   pcall(function() keyDown(code) end)
-  task.wait(0.1)
+  task.wait(0.5)
   pcall(function() keyUp(code) end)
   return true
 end
@@ -3109,10 +3109,13 @@ local function dropUnitOnce(itemName, myToken)
   -- were raised slightly (0.05->0.08 click, 0.05->0.08 poll) because laggy
   -- servers never registered the old turbo beats and items read as stuck.
   local fast = Flags.MultiDrop and true or false
-  local wClick = fast and 0.03 or 0.08
-  local wSettle = fast and 0.06 or 0.15
-  local pollN = fast and 12 or 30
-  local pollW = fast and 0.05 or 0.08
+  -- slow-drop pacing: every press breathes 500ms so the server registers
+  -- each click (turbo presses got eaten). poll window is 10 beats since
+  -- each beat now costs half a second.
+  local wClick = 0.5
+  local wSettle = 0.5
+  local pollN = 10
+  local pollW = 0.5
   local function isGuiSlot(n)
     if n == nil then return false end
     local cls = nil
@@ -3151,7 +3154,7 @@ local function dropUnitOnce(itemName, myToken)
       end
       if hum and hum.EquipTool then hum:EquipTool(tool) end
     end)
-    task.wait(fast and 0.08 or 0.15)
+    task.wait(0.5)
   end
   if cancelledDrop(myToken) then return "stopped" end
   -- leftover confirmation first, then Drop + a fast poll for the popup.
@@ -3163,7 +3166,7 @@ local function dropUnitOnce(itemName, myToken)
   if preConfirm then
     clickGui(preConfirm)
     say("Conform pressed for " .. itemName)
-    if DropDiag.verifyDrop(itemName, before, 0.25) then
+    if DropDiag.verifyDrop(itemName, before, 0.5) then
       return "fired"
     end
     say("Old popup didn't drop it - continuing to Drop")
@@ -3200,7 +3203,7 @@ local function dropUnitOnce(itemName, myToken)
       if bkConfirm then
         clickGui(bkConfirm)
         say("Conform pressed for " .. itemName .. " (backspace)")
-        if DropDiag.verifyDrop(itemName, before, 0.25) then
+        if DropDiag.verifyDrop(itemName, before, 0.5) then
           return "fired"
         end
       end
@@ -3259,14 +3262,14 @@ local function dropUnitOnce(itemName, myToken)
   if confirmBtn then
     clickGui(confirmBtn)
     say("Conform pressed for " .. itemName)
-    if DropDiag.verifyDrop(itemName, before, fast and 0.12 or 0.25) then
+    if DropDiag.verifyDrop(itemName, before, 0.5) then
       return "fired"
     end
     -- too-fast click eaten by a busy server: one slower second press.
     say("Conform didn't land - pressing again, slower")
-    task.wait(0.15)
+    task.wait(0.5)
     clickGui(confirmBtn)
-    task.wait(fast and 0.15 or 0.35)
+    task.wait(0.5)
     local s2, c2 = findItemSlot(itemName)
     if s2 == nil or (c2 or 1) < before then
       say("Dropped " .. itemName .. " (confirm 2nd press)")
@@ -3304,7 +3307,7 @@ local function dropUnitOnce(itemName, myToken)
     if kb then
       clickGui(kb)
       say("Conform pressed for " .. itemName .. " (key)")
-      if DropDiag.verifyDrop(itemName, before, 0.25) then
+      if DropDiag.verifyDrop(itemName, before, 0.5) then
         return "fired"
       end
     end
@@ -3473,7 +3476,7 @@ local function dropSpamRandom(myToken)
       -- crash guard: every dropped unit spawns a physical tool in one pile;
       -- hammering them out back-to-back overloads physics and kills the
       -- client, so breathe after each unit + a longer settle every 25.
-      if Flags.MultiDrop then task.wait(0.15) else task.wait(0.35) end
+      task.wait(0.5) -- crash guard: breathe after every unit
       if units % 25 == 0 then
         say("Drop breather at " .. units .. " - letting the pile settle")
         task.wait(2.5)
@@ -3536,7 +3539,7 @@ local function dropSpamRandom(myToken)
         -- one remote sweep, then stop.
         for _, nm in ipairs(presentDropNames()) do
           tryDropRemote(findHeldTool(nm), nm)
-          task.wait(0.1)
+          task.wait(0.5)
         end
         refreshInventory()
         if totalDropUnits() >= lastTotal then
@@ -3547,7 +3550,7 @@ local function dropSpamRandom(myToken)
         flatRebuilds = 0
       end
     else
-      if Flags.MultiDrop then task.wait(0.01) else task.wait(0.03) end
+      task.wait(0.5)
     end
   end
   setStatus("Status: drop gave up after 200 cycles")
@@ -3712,7 +3715,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v2.7", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v2.8", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Pick a tab to begin.", Duration = 3 })
 
 local MainTab = Window:AddTab("Main", "home")
@@ -4180,7 +4183,7 @@ UI.dropToggle = DropsTab:AddToggle({
 
 DropsTab:AddToggle({
   Title    = "Multidrop",
-  Subtitle = "Faster cycle: tighter waits, rebuild every 5th (less safe on lag)",
+  Subtitle = "Rebuild every 5th instead of 3rd (all drop presses paced 500ms)",
   Icon     = "zap",
   Default  = false,
   Callback = function(state)
