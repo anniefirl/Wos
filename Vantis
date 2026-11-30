@@ -399,10 +399,15 @@ local function pinTo(rp)
         local dist = 0
         pcall(function() dist = (cf.Position - hrp.CFrame.Position).Magnitude end)
         local t = math.max(dist / 150, 0.1)
-        activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = cf})
-        activeTween:Play()
-        task.wait(t + 0.1)
-        activeTween = nil
+        if t > 8 then
+          say("Glide ride too long - snapping instead")
+          pcall(function() hrp.CFrame = cf end)
+        else
+          activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = cf})
+          activeTween:Play()
+          task.wait(t + 0.1)
+          activeTween = nil
+        end
         glided = true
       end
     end)
@@ -2083,16 +2088,25 @@ local function glideToDropSpot()
     Flags.DropSpotHeld = false
     return false
   end
+  -- never hang the button silently: a far spot means a minute-long ride
+  -- with zero feedback, which reads as "everything broke". far spots drop
+  -- in place instead.
+  local dist = 0
+  pcall(function()
+    local a = dest.Position
+    local b = hrp.CFrame.Position
+    local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+  end)
+  say("Riding to drop spot (" .. math.floor(dist) .. " studs)...")
+  if dist > 900 then
+    Flags.DropSpotHeld = false
+    say("Drop spot too far - dropping where you stand")
+    return false
+  end
   local tweened = false
   pcall(function()
     if TweenService ~= nil and TweenService.Create ~= nil then
-      local dist = 0
-      pcall(function()
-        local a = dest.Position
-        local b = hrp.CFrame.Position
-        local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
-        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-      end)
       local t = math.max(dist / 150, 0.1)
       activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = dest})
       activeTween:Play()
@@ -3698,7 +3712,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v2.6", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v2.7", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Pick a tab to begin.", Duration = 3 })
 
 local MainTab = Window:AddTab("Main", "home")
@@ -4247,23 +4261,56 @@ teleportToPos = function(x, y, z, label)
   setNoclip(true)
   local dest = Vector3.new(x, y, z)
   local cf = CFrame.new(dest.X, dest.Y, dest.Z)
+  say("Teleporting (" .. x .. ", " .. y .. ", " .. z .. ")...")
   local arrived = false
   if Flags.FarmMethod == "Glide" then
-    local glided = false
-    pcall(function()
-      if TweenService ~= nil and TweenService.Create ~= nil then
-        local dist = 0
-        pcall(function() dist = (cf.Position - hrp.CFrame.Position).Magnitude end)
-        local t = math.max(dist / 150, 0.1)
-        activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = cf})
-        activeTween:Play()
-        task.wait(t + 0.1)
-        activeTween = nil
-        glided = true
+    -- long rides split into <=1200-stud legs: one giant tween hangs the
+    -- button for the whole flight with zero feedback.
+    local legs = 0
+    while legs < 6 do
+      local dleg = 0
+      pcall(function()
+        local a = cf.Position
+        local b = hrp.CFrame.Position
+        local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+        dleg = math.sqrt(dx * dx + dy * dy + dz * dz)
+      end)
+      if dleg <= 8 then break end
+      local target = cf
+      if dleg > 1200 then
+        pcall(function()
+          local p = hrp.CFrame.Position
+          local a = cf.Position
+          local dx, dy, dz = a.X - p.X, a.Y - p.Y, a.Z - p.Z
+          local L = math.sqrt(dx * dx + dy * dy + dz * dz)
+          if L > 0 then
+            target = CFrame.new(p.X + dx / L * 1200, p.Y + dy / L * 1200, p.Z + dz / L * 1200)
+          end
+        end)
       end
-    end)
-    if not glided then
-      pcall(function() hrp.CFrame = cf end)
+      local glided = false
+      pcall(function()
+        if TweenService ~= nil and TweenService.Create ~= nil then
+          local tleg = 0
+          pcall(function()
+            local a = target.Position
+            local b = hrp.CFrame.Position
+            local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+            tleg = math.sqrt(dx * dx + dy * dy + dz * dz) / 150
+          end)
+          local t = math.max(tleg, 0.1)
+          activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = target})
+          activeTween:Play()
+          task.wait(t + 0.1)
+          activeTween = nil
+          glided = true
+        end
+      end)
+      if not glided then
+        pcall(function() hrp.CFrame = target end)
+      end
+      task.wait(0.2)
+      legs = legs + 1
     end
   else
     pcall(function() hrp.CFrame = cf end)
