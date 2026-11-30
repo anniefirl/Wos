@@ -1616,22 +1616,82 @@ local anchorChar -- forward: glideToDropSpot calls it; defined below
 local function findInventoryGui()
   local pg = getPlayerGui()
   if not pg then return nil end
-  -- this game's frame first, then generic matches
-  local exact = nil
-  pcall(function() exact = pg:FindFirstChild("InventoryFrame", true) end)
-  if exact then return exact end
-  pcall(function() exact = pg:FindFirstChild("Inventory", true) end)
-  if exact then return exact end
-  local found = nil
+  -- this game's frame first, then generic matches.
+  -- CANDIDATE SCORING (not first-match): the bag exists as several copies
+  -- (live BaseGui/Overlay frame + dead Bin/Driver duplicates + *_New skins)
+  -- and first-match-wins can lock every click onto a dead copy: slots read
+  -- fine, counts look right, but no press ever lands - clicks with no
+  -- drops. score every candidate and take the live one. never throws.
+  local function frameShown(f)
+    local shown = true
+    pcall(function()
+      local cur = f
+      while cur do
+        local cls = cur.ClassName
+        if cls == "PlayerGui" or cls == "DataModel" then break end
+        if cls == "ScreenGui" then
+          if cur.Enabled == false then shown = false break end
+        elseif cur.Visible == false then shown = false break end
+        cur = cur.Parent
+      end
+    end)
+    return shown
+  end
+  local function scoreInvFrame(f)
+    if not frameShown(f) then return -1000 end
+    local score = 0
+    pcall(function()
+      local cur = f.Parent
+      while cur do
+        local cls = cur.ClassName
+        if cls == "PlayerGui" or cls == "DataModel" then break end
+        local n = string.lower(cur.Name or "")
+        -- the live bag lives under BaseGui/Overlay; dead copies under Bin.
+        if n == "basegui" or n == "overlay" then score = score + 50 end
+        if n == "bin" or n == "driver" or string.find(n, "driver", 1, true) then
+          score = score - 200
+        end
+        cur = cur.Parent
+      end
+    end)
+    -- density: the live bag holds the real slots + buttons.
+    pcall(function()
+      local n = 0
+      for _, d in ipairs(f:GetDescendants()) do
+        local c = d.ClassName
+        if c == "ImageButton" or c == "TextButton" then
+          n = n + 1
+          if n >= 60 then break end
+        end
+      end
+      score = score + n
+    end)
+    return score
+  end
+  local cands = {}
   pcall(function()
     for _, d in ipairs(pg:GetDescendants()) do
-      if d.Name and string.find(string.lower(d.Name), "inventory") then
-        found = d
-        break
+      if d.Name == "InventoryFrame" or d.Name == "Inventory" then
+        cands[#cands + 1] = d
       end
     end
   end)
-  return found
+  if #cands == 0 then
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if d.Name and string.find(string.lower(d.Name), "inventory") then
+          cands[#cands + 1] = d
+          break
+        end
+      end
+    end)
+  end
+  local best, bestScore = nil, nil
+  for _, c in ipairs(cands) do
+    local s = scoreInvFrame(c)
+    if bestScore == nil or s > bestScore then best, bestScore = c, s end
+  end
+  return best
 end
 
 -- cached inventory frame: recursive PlayerGui scans are the biggest lag
@@ -2534,6 +2594,24 @@ local function findDropButtonForSlot(slot, frame, snap)
   return findDropButton(nil, frame, snap)
 end
 
+-- the Drop button can lag behind selection on a busy server: poll briefly
+-- for the slot's own category button instead of judging it missing after
+-- one fixed wait (fast servers hit the fast path and pay nothing). always
+-- resolves the frame fresh - a rebuild may have swapped it. never throws.
+-- returns the button or nil.
+local function waitDropButtonForSlot(guiSlot, timeout)
+  timeout = timeout or 1
+  local t0 = tick()
+  while true do
+    local f = getInvFrame()
+    local b = findDropButtonForSlot(guiSlot, f, nil)
+    if b then return b end
+    local now = tick()
+    if now - t0 >= timeout then return nil end
+    task.wait(0.08)
+  end
+end
+
 -- true when the button (and its parents) are actually shown
 btnUsable = function(b)
   local ok = true
@@ -2779,7 +2857,12 @@ local function dropUnitOnce(itemName, myToken)
     task.wait(wSettle)
     return "fired"
   end
-  local dropBtn = findDropButtonForSlot(guiSlot, frameB, snapB)
+  -- fast path first (same snapshot), then a ~1s poll: on a busy server the
+  -- Drop button lags a beat behind selection, and one fixed 0.08s wait used
+  -- to condemn it as missing.
+  local dropBtn = nil
+  if frameB then dropBtn = findDropButtonForSlot(guiSlot, frameB, snapB) end
+  if not dropBtn then dropBtn = waitDropButtonForSlot(guiSlot, 1) end
   if not dropBtn then
     -- one re-tap: selection can lag a beat behind the slot press on a busy
     -- server. only a missing button after TWO taps counts as stuck, so a
@@ -2792,8 +2875,9 @@ local function dropUnitOnce(itemName, myToken)
       task.wait(wClick)
     end
     local frameB2, snapB2 = snapshotFrame()
-    dropBtn = findDropButtonForSlot(guiSlot, frameB2, snapB2)
+    dropBtn = waitDropButtonForSlot(guiSlot, 0.8)
     if not dropBtn then
+      say("No Drop button for " .. itemName .. " after taps")
       -- keyboard path: Backspace drops the selected slot with no button.
       -- if a confirm pops from it, press it and count the unit.
       pressBackspace()
@@ -4096,6 +4180,40 @@ if FALLBACK then
       local pg = Instance.new("PlayerGui")
       pg.Name = "PlayerGui"
       LP.PlayerGui = pg
+      -- dead duplicate FIRST in tree order, like the real game's Bin.Driver
+      -- copy: naive first-match search locks onto it and every click hits a
+      -- dead bag. the scorer must skip it for the live BaseGui frame.
+      -- (one table, not 7 locals: the main chunk has a 200-local cap.)
+      local deadUI = {}
+      deadUI.binGui = Instance.new("ScreenGui")
+      deadUI.binGui.Name = "Bin"
+      deadUI.binGui.Enabled = true
+      deadUI.binGui.Parent = pg
+      deadUI.driver = Instance.new("Frame")
+      deadUI.driver.Name = "Driver"
+      deadUI.driver.Visible = true
+      deadUI.driver.Parent = deadUI.binGui
+      deadUI.frame = Instance.new("Frame")
+      deadUI.frame.Name = "InventoryFrame"
+      deadUI.frame.Visible = true
+      deadUI.frame.Parent = deadUI.driver
+      deadUI.list = Instance.new("ScrollingFrame")
+      deadUI.list.Name = "ItemList"
+      deadUI.list.Parent = deadUI.frame
+      deadUI.slot = Instance.new("ImageButton")
+      deadUI.slot.Name = "GhostArrow"
+      deadUI.slot.Visible = true
+      deadUI.slot.Parent = deadUI.list
+      deadUI.lab = Instance.new("TextLabel")
+      deadUI.lab.Name = "TextLabel"
+      deadUI.lab.Text = "x99"
+      deadUI.lab.Parent = deadUI.slot
+      deadUI.slot._left = 99
+      deadUI.btn = Instance.new("ImageButton")
+      deadUI.btn.Name = "DropButton"
+      deadUI.btn.Visible = true
+      deadUI.btn.Parent = deadUI.frame
+      deadUI.btn.Activated:Connect(function() end)
       local base = Instance.new("ScreenGui")
       base.Name = "BaseGui"
       base.Enabled = true
