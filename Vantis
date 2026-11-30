@@ -6,7 +6,7 @@
 -- Strict Luau subset (no +=, no continue): runs on stock Lua 5.3 too.
 
 local MODULE_URLS = {
-  Drops = "https://raw.githubusercontent.com/yourname/serene/main/drops.lua",
+  Drops = "https://github.com/anniefirl/Wos/blob/main/Vantis",
 }
 
 local Players = game:GetService("Players")
