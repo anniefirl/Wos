@@ -2035,7 +2035,9 @@ local function glideToDropSpot()
     Flags.DropSpotHeld = false
     return false
   end
-  task.wait(0.3)
+  -- full second before reading back: a rejected set only shows once the
+  -- server's correction arrives. reading at 0.3s verified the local lie.
+  task.wait(1.0)
   -- 50-degree tilt via Orientation (a plain Vector3 write, not CFrame).
   pcall(function()
     hrp.Orientation = Vector3.new(-DROP_PITCH_DEG, 0, 0)
@@ -2664,8 +2666,10 @@ function DropDiag.hiddenButtonForSlot(slot)
   return nil
 end
 function DropDiag.report()
+  local lines = {}
+  local function dlog(m) lines[#lines + 1] = m; say(m) end
   local frame = getInvFrame()
-  say("Diag: frame = " .. (frame and DropDiag.instPath(frame) or "NONE"))
+  dlog("Diag: frame = " .. (frame and DropDiag.instPath(frame) or "NONE"))
   if not frame then return end
   local shown = "?"
   pcall(function()
@@ -2681,7 +2685,7 @@ function DropDiag.report()
       guard = guard + 1
     end
   end)
-  say("Diag: frame visible chain = " .. shown)
+  dlog("Diag: frame visible chain = " .. shown)
   local s, c = nil, nil
   local hitName = nil
   for _, itemName in ipairs(DropOrder) do
@@ -2692,9 +2696,9 @@ function DropDiag.report()
     end
   end
   if not s then
-    say("Diag: no DropOrder slot found in this frame")
+    dlog("Diag: no DropOrder slot found in this frame")
   else
-    say("Diag: slot '" .. hitName .. "' x" .. (c or 1) .. " [" .. tostring(s.ClassName) .. "] at " .. DropDiag.instPath(s))
+    dlog("Diag: slot '" .. hitName .. "' x" .. (c or 1) .. " [" .. tostring(s.ClassName) .. "] at " .. DropDiag.instPath(s))
     -- dump the slot's category container: every child with class/vis/text.
     local cur = nil
     pcall(function() cur = s.Parent end)
@@ -2705,12 +2709,12 @@ function DropDiag.report()
       pcall(function() cls = cur.ClassName end)
       if cls == "PlayerGui" or cls == "DataModel" then break end
       if DropDiag.buttonInNoVis(cur) then
-        say("Diag: category container = " .. DropDiag.instPath(cur))
+        dlog("Diag: category container = " .. DropDiag.instPath(cur))
         local all = nil
         pcall(function() all = cur:GetDescendants() end)
         if all then
           for i, d in ipairs(all) do
-            if i > 40 then say("Diag: ... (truncated)") break end
+            if i > 40 then dlog("Diag: ... (truncated)") break end
             local vis = "?"
             pcall(function() vis = tostring(d.Visible) end)
             local txt = ""
@@ -2718,7 +2722,7 @@ function DropDiag.report()
               local t = d.Text
               if t then txt = " text=" .. tostring(t):sub(1, 40) end
             end)
-            say("Diag: " .. tostring(d.ClassName) .. " '" .. tostring(d.Name) .. "' vis=" .. vis .. txt)
+            dlog("Diag: " .. tostring(d.ClassName) .. " '" .. tostring(d.Name) .. "' vis=" .. vis .. txt)
           end
         end
         dumped = true
@@ -2726,7 +2730,7 @@ function DropDiag.report()
       pcall(function() cur = cur.Parent end)
       guard = guard + 1
     end
-    if not dumped then say("Diag: no container with a Drop button above the slot") end
+    if not dumped then dlog("Diag: no container with a Drop button above the slot") end
   end
   -- bag-wide sweep: every drop-named node with its path + visibility.
   do
@@ -2741,12 +2745,20 @@ function DropDiag.report()
           if string.find(nm, "drop", 1, true) then
             local vis = "?"
             pcall(function() vis = tostring(d.Visible) end)
-            say("Diag: drop-named: " .. tostring(d.ClassName) .. " '" .. tostring(d.Name) .. "' vis=" .. vis .. " at " .. DropDiag.instPath(d))
+            dlog("Diag: drop-named: " .. tostring(d.ClassName) .. " '" .. tostring(d.Name) .. "' vis=" .. vis .. " at " .. DropDiag.instPath(d))
           end
         end
       end
     end
   end
+  -- clipboard: one paste from the user beats twenty questions. silent when
+  -- the executor has no setclipboard.
+  pcall(function()
+    if setclipboard then
+      setclipboard(table.concat(lines, "\n"))
+      say("Diag copied to clipboard - paste it in chat")
+    end
+  end)
 end
 
 -- true when the button (and its parents) are actually shown
