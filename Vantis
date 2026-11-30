@@ -95,6 +95,7 @@ local UI = { status = nil, console = nil, farmStatus = nil, farmCount = nil,
 local function say(msg)
   print(msg)
   if UI.console then pcall(function() UI.console:Write(msg) end) end
+  pcall(function() if UI.hudSay then UI.hudSay(msg) end end)
 end
 
 local function setStatus(msg)
@@ -1729,6 +1730,52 @@ local function getInvFrame()
   invFrameCache = f
   invFrameCacheAt = tick()
   return f
+end
+
+-- on-screen mini-log: executor consoles are invisible in-game, so the last
+-- lines mirror into a small always-on-top box. missing APIs are
+-- pcall-swallowed (the editor mock lacks Color3/UDim2 statics), so this is a
+-- silent no-op where it can't render. stored on UI: no new main-chunk
+-- locals (200-local cap).
+UI.hudSay = function(msg)
+  pcall(function()
+    if UI.hud == nil then
+      local pg = getPlayerGui()
+      if not pg then return end
+      local gui = Instance.new("ScreenGui")
+      gui.Name = "SereneHud"
+      pcall(function() gui.ResetOnSpawn = false end)
+      pcall(function() gui.DisplayOrder = 9999 end)
+      pcall(function() gui.IgnoreGuiInset = true end)
+      gui.Parent = pg
+      local box = Instance.new("TextLabel")
+      box.Name = "Log"
+      pcall(function()
+        box.BackgroundTransparency = 0.35
+        box.BackgroundColor3 = Color3.new(0, 0, 0)
+        box.TextColor3 = Color3.new(0.6, 1, 1)
+        box.TextSize = 12
+        box.Font = Enum.Font.Code
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.TextYAlignment = Enum.TextYAlignment.Top
+      end)
+      pcall(function()
+        box.Position = UDim2.new(0, 6, 0, 220)
+        box.Size = UDim2.new(0, 340, 0, 160)
+      end)
+      pcall(function() box.TextWrapped = true end)
+      box.Parent = gui
+      UI.hudGui = gui
+      UI.hud = box
+      UI.hudLines = {}
+    end
+    if UI.hud == nil then return end
+    local ls = UI.hudLines
+    if ls == nil then return end
+    ls[#ls + 1] = tostring(msg)
+    while #ls > 12 do table.remove(ls, 1) end
+    UI.hud.Text = table.concat(ls, "\n")
+  end)
 end
 
 local function setGuiOpen(gui, open)
@@ -3635,7 +3682,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v1.0", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v2.3", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Pick a tab to begin.", Duration = 3 })
 
 local MainTab = Window:AddTab("Main", "home")
