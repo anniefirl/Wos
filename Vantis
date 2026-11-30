@@ -2504,6 +2504,36 @@ local function findDropButton(exceptBtn, preFrame, preAll)
   return nil
 end
 
+-- per-category Drop: every ItemFrame owns its OWN DropButton, so the first
+-- "DropButton" in tree order can belong to a different category than the
+-- clicked slot - pressing it drops nothing (the clicks-but-no-drop bug).
+-- walk up from the slot and take the nearest ancestor that owns a
+-- DropButton (the slot's own category); global search is only the fallback.
+-- never throws.
+local function findDropButtonForSlot(slot, frame, snap)
+  if slot then
+    local cur = nil
+    pcall(function() cur = slot.Parent end)
+    while cur ~= nil do
+      if frame ~= nil and cur == frame then
+        local b = findDropButtonIn(cur)
+        if b then return b end
+        break
+      end
+      local cls = nil
+      pcall(function() cls = cur.ClassName end)
+      if cls == "PlayerGui" or cls == "DataModel" then break end
+      local b = findDropButtonIn(cur)
+      if b then return b end
+      local nx = nil
+      pcall(function() nx = cur.Parent end)
+      if nx == nil then break end
+      cur = nx
+    end
+  end
+  return findDropButton(nil, frame, snap)
+end
+
 -- true when the button (and its parents) are actually shown
 btnUsable = function(b)
   local ok = true
@@ -2749,7 +2779,7 @@ local function dropUnitOnce(itemName, myToken)
     task.wait(wSettle)
     return "fired"
   end
-  local dropBtn = findDropButton(nil, frameB, snapB)
+  local dropBtn = findDropButtonForSlot(guiSlot, frameB, snapB)
   if not dropBtn then
     -- one re-tap: selection can lag a beat behind the slot press on a busy
     -- server. only a missing button after TWO taps counts as stuck, so a
@@ -2762,7 +2792,7 @@ local function dropUnitOnce(itemName, myToken)
       task.wait(wClick)
     end
     local frameB2, snapB2 = snapshotFrame()
-    dropBtn = findDropButton(nil, frameB2, snapB2)
+    dropBtn = findDropButtonForSlot(guiSlot, frameB2, snapB2)
     if not dropBtn then
       -- keyboard path: Backspace drops the selected slot with no button.
       -- if a confirm pops from it, press it and count the unit.
@@ -4077,14 +4107,42 @@ if FALLBACK then
       frame.Name = "InventoryFrame"
       frame.Visible = true
       frame.Parent = overlay
-      local itemFrame = Instance.new("Frame")
-      itemFrame.Name = "ItemFrame"
-      itemFrame.Parent = frame
-      local itemList = Instance.new("ScrollingFrame")
-      itemList.Name = "ItemList"
-      itemList.Parent = itemFrame
+      local itemFrameA = Instance.new("Frame")
+      itemFrameA.Name = "ItemFrame"
+      itemFrameA.Parent = frame
+      local itemListA = Instance.new("ScrollingFrame")
+      itemListA.Name = "ItemList"
+      itemListA.Parent = itemFrameA
+      local itemFrameB = Instance.new("Frame")
+      itemFrameB.Name = "ItemFrame"
+      itemFrameB.Parent = frame
+      local itemListB = Instance.new("ScrollingFrame")
+      itemListB.Name = "ItemList"
+      itemListB.Parent = itemFrameB
       local selectedSlot = nil
-      local function makeDemoSlot(itemName, count)
+      local function makeDropButton(itemList, itemFrame)
+        local dropBtn = Instance.new("ImageButton")
+        dropBtn.Name = "DropButton"
+        dropBtn.Visible = true
+        dropBtn.Parent = itemFrame
+        -- faithful to the real game: each category button only drops ITS
+        -- OWN selected slot. a press with another category's slot selected
+        -- does nothing - the bug the scoped search fixes.
+        dropBtn.Activated:Connect(function()
+          if selectedSlot == nil then return end
+          if selectedSlot.Parent ~= itemList then return end
+          selectedSlot._left = selectedSlot._left - 1
+          if selectedSlot._left <= 0 then
+            selectedSlot:Destroy()
+            selectedSlot = nil
+          else
+            for _, c in ipairs(selectedSlot:GetChildren()) do
+              if c.ClassName == "TextLabel" then c.Text = "x" .. selectedSlot._left end
+            end
+          end
+        end)
+      end
+      local function makeDemoSlot(itemList, itemName, count)
         local slot = Instance.new("ImageButton")
         slot.Name = itemName
         slot.Visible = true
@@ -4097,25 +4155,11 @@ if FALLBACK then
         slot.Activated:Connect(function() selectedSlot = slot end)
         return slot
       end
-      makeDemoSlot("LegendaryArrow", 3)
-      makeDemoSlot("StandArrow", 1)
-      makeDemoSlot("LocacacaFruit", 2)
-      local dropBtn = Instance.new("ImageButton")
-      dropBtn.Name = "DropButton"
-      dropBtn.Visible = true
-      dropBtn.Parent = itemFrame
-      dropBtn.Activated:Connect(function()
-        if selectedSlot == nil then return end
-        selectedSlot._left = selectedSlot._left - 1
-        if selectedSlot._left <= 0 then
-          selectedSlot:Destroy()
-          selectedSlot = nil
-        else
-          for _, c in ipairs(selectedSlot:GetChildren()) do
-            if c.ClassName == "TextLabel" then c.Text = "x" .. selectedSlot._left end
-          end
-        end
-      end)
+      makeDropButton(itemListA, itemFrameA)
+      makeDropButton(itemListB, itemFrameB)
+      makeDemoSlot(itemListA, "LegendaryArrow", 3)
+      makeDemoSlot(itemListA, "StandArrow", 1)
+      makeDemoSlot(itemListB, "LocacacaFruit", 2)
       print("Demo: 3-item inventory placed (stand-ins).")
       dropSpamRandom(nil)
       say("Drop demo: all stacks to 0 (pass done)")
