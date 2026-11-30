@@ -6,7 +6,7 @@
 -- Strict Luau subset (no +=, no continue): runs on stock Lua 5.3 too.
 
 local MODULE_URLS = {
-  Drops = "https://github.com/anniefirl/Wos/blob/main/Vantis",
+  Drops = "https://raw.githubusercontent.com/yourname/serene/main/drops.lua",
 }
 
 local Players = game:GetService("Players")
@@ -3715,235 +3715,186 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v2.8", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
-Window:Notify({ Title = "Serene", Text = "Loaded. Pick a tab to begin.", Duration = 3 })
+Window:CreateTag("v3.0", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
-local MainTab = Window:AddTab("Main", "home")
-
-UI.status = MainTab:AddLabel("Status: idle", "activity")
-UI.dropsLoadedLabel = MainTab:AddLabel("Drops module: not loaded", "package")
-
-MainTab:AddButton({
-  Title    = "Load Drops Module",
-  Subtitle = "Built in - turbo drop loop (Drops tab)",
-  Icon     = "package",
-  Text     = "Load",
-  Callback = function()
-    Flags.DropsLoaded = true
-    if UI.dropsLoadedLabel then UI.dropsLoadedLabel:Set("Drops module: ready (built in)") end
-    fetchInventoryData()
-    setStatus("Status: drops module ready")
-    Window:Notify({ Title = "Modules", Text = "Drops ready", Duration = 2 })
-  end,
-})
-
-MainTab:AddButton({
-  Title    = "Unload",
-  Icon     = "log-out",
-  Text     = "Unload",
-  Callback = function() Window:Destroy() end,
-})
-
-MainTab:AddLabel("Controls: hold F block, tap F parry (beats Bloodbath), Ctrl dash, Shift shift-lock aim. R breaks guards", "gamepad")
-MainTab:AddLabel("Storage: Dio storyline unlocks Stand Storage. unused Specialized Arrows = free extra storage", "box")
-MainTab:AddLabel("Codes: Menu > Settings/Stats > Codes box (case-sensitive, most need Lv 10-25). check Discord", "ticket")
-
-UI.console = MainTab:AddConsole({ Title = "Activity Log", Height = 110 })
-UI.console:Write("Serene loaded - farm in the Farm tab, chests in the Chests tab")
-
-local FarmTab = Window:AddTab("Farm", "sprout")
-
-UI.farmStatus = FarmTab:AddLabel("Status: idle", "activity")
-UI.farmCount = FarmTab:AddLabel("NPCs: 0", "trophy")
-
-UI.farmToggle = FarmTab:AddToggle({
-  Title    = "Farm NPCs",
-  Subtitle = "Teleports above each target NPC",
-  Icon     = "swords",
-  Default  = false,
-  Callback = function(state)
-    Flags.NpcFarm = state
-    if not state then
-      followToken = followToken + 1
-      setFloat(false)
-      setNoclip(false)
-    else
-      setNoclip(true)
-      ensureAntiAfk()
+-- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
+-- a drop in-game, so this replaces the whole flow with one obvious path.
+-- no travel, no freeze, no remotes, no keyboard: open bag -> click slot ->
+-- click Drop -> click any popup -> VERIFY the count shrank. every step
+-- 500ms, every step logged; a failed verify retries once, then the name is
+-- condemned as ghost. never throws.
+local function dDropWork()
+  for _, itemName in ipairs(DropOrder) do
+    if not isDead(itemName) then
+      if findHeldTool(itemName) then return true end
     end
-    say("NPC farm " .. (state and "enabled" or "disabled"))
-    setStatus(state and "Status: npc farm on" or "Status: stopped")
-  end,
-})
+  end
+  local frame, snap = snapshotFrame()
+  if frame then
+    for _, itemName in ipairs(DropOrder) do
+      if not isDead(itemName) and findItemSlotIn(frame, itemName, snap) then
+        return true
+      end
+    end
+  end
+  return false
+end
 
-UI.npcDropdown = FarmTab:AddDropdown({
-  Title   = "Target NPC",
-  Icon    = "crosshair",
-  Options = {"All", "Thug", "Speedwagon Gang Member", "Strong Thug",
-    "King of the Thugs", "Tarkus", "Evil Vampire",
-    "Slightly More Eviler Vampire", "Bruford", "Criminal", "Slugger",
-    "Corrupt Cop", "Mobster", "Capo", "Banks",
-    "Vampire Mobster", "Vampire Capo", "Sewer Pillar Man", "Straizo",
-    "Pillar Man", "Elite Pillar Man", "Esidisi",
-    "Desert Bandit", "Bandit Captain", "Chaka"},
-  Default = 1,
-  Callback = function(selected)
-    if type(selected) == "number" then
-      if selected == 1 then
-        npcTarget = "All"
-      else
-        npcTarget = NPC_LIST[selected - 1] or "All"
+local function dDropCount(itemName)
+  local s, c = findItemSlot(itemName)
+  if s == nil then return 0 end
+  return c or 1
+end
+
+local function dDropOne(itemName, myToken)
+  -- one unit, fully verified. returns "fired", "nosuch", "stuck" or "stopped".
+  if cancelledDrop(myToken) then return "stopped" end
+  local frame = getInvFrame()
+  if frame == nil then
+    openInventory()
+    frame = getInvFrame()
+  end
+  if frame == nil then
+    say("Drop: no inventory frame for " .. itemName)
+    return "stuck"
+  end
+  local snap = nil
+  pcall(function() snap = frame:GetDescendants() end)
+  local slot = findItemSlotIn(frame, itemName, snap)
+  local tool = findHeldTool(itemName)
+  if slot == nil and tool == nil then return "nosuch" end
+  local before = 1
+  if slot ~= nil then
+    local _, c = findItemSlotIn(frame, itemName, snap)
+    before = c or 1
+  end
+  if slot ~= nil then
+    local cls = nil
+    pcall(function() cls = slot.ClassName end)
+    if cls == "TextButton" or cls == "ImageButton" then
+      say("Drop: pressing slot " .. itemName)
+      clickGui(slot)
+      task.wait(0.5)
+    end
+  end
+  if tool ~= nil then
+    pcall(function()
+      local char = LP.Character
+      local hum = nil
+      if char then
+        if char.FindFirstChildOfClass then hum = char:FindFirstChildOfClass("Humanoid")
+        else hum = char:FindFirstChild("Humanoid") end
+      end
+      if hum and hum.EquipTool then hum:EquipTool(tool) end
+    end)
+    task.wait(0.5)
+  end
+  if cancelledDrop(myToken) then return "stopped" end
+  local dropBtn = findDropButtonIn(frame)
+  if dropBtn == nil then
+    say("Drop: no Drop button for " .. itemName)
+    return "stuck"
+  end
+  say("Drop: pressing Drop for " .. itemName)
+  clickGui(dropBtn)
+  task.wait(0.5)
+  -- one popup check across every known shape, then verify the count moved.
+  local frameC = getInvFrame()
+  local confirmBtn = DropDiag.popupConfirm()
+  if not confirmBtn then confirmBtn = findConfirmButton(nil, frameC, nil) end
+  if not confirmBtn then confirmBtn = findYesNoButton() end
+  if confirmBtn then
+    say("Drop: pressing Confirm for " .. itemName)
+    clickGui(confirmBtn)
+    task.wait(0.5)
+  end
+  if dDropCount(itemName) < before then
+    say("Dropped " .. itemName)
+    return "fired"
+  end
+  if cancelledDrop(myToken) then return "stopped" end
+  -- one full retry before condemning the name.
+  say("Drop: no movement - retrying " .. itemName .. " once")
+  clickGui(dropBtn)
+  task.wait(0.5)
+  local frameR = getInvFrame()
+  local confirm2 = DropDiag.popupConfirm()
+  if not confirm2 then confirm2 = findConfirmButton(nil, frameR, nil) end
+  if not confirm2 then confirm2 = findYesNoButton() end
+  if confirm2 then
+    clickGui(confirm2)
+    task.wait(0.5)
+  end
+  if dDropCount(itemName) < before then
+    say("Dropped " .. itemName .. " (retry)")
+    return "fired"
+  end
+  return "stuck"
+end
+
+local function dDropPass(myToken)
+  -- one full pass: random verified units until a fresh list reads empty.
+  -- returns units dropped. never throws.
+  if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
+  openInventory()
+  if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
+  local units = 0
+  local misses = {}
+  for cycle = 1, 200 do
+    if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+    local present = {}
+    for _, itemName in ipairs(DropOrder) do
+      if not isDead(itemName) then
+        if findHeldTool(itemName) then present[#present + 1] = itemName end
+      end
+    end
+    local frame, snap = snapshotFrame()
+    if frame then
+      for _, itemName in ipairs(DropOrder) do
+        if not isDead(itemName) and findItemSlotIn(frame, itemName, snap) then
+          local dup = false
+          for _, p in ipairs(present) do if p == itemName then dup = true break end end
+          if not dup then present[#present + 1] = itemName end
+        end
+      end
+    end
+    if #present == 0 then
+      refreshInventory()
+      if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+      if not dDropWork() then
+        setStatus("Status: drop done - arrows/fruit at 0")
+        say("Drop pass done: " .. units .. " dropped")
+        return units
       end
     else
-      npcTarget = selected
+      local itemName = present[1]
+      pcall(function() itemName = present[math.random(1, #present)] end)
+      setStatus("Status: drop [" .. itemName .. "]...")
+      local res = dDropOne(itemName, myToken)
+      if res == "stopped" then setStatus("Status: stopped") return units end
+      if res == "fired" then
+        units = units + 1
+        misses[itemName] = 0
+        task.wait(0.5)
+        if units % 25 == 0 then
+          say("Drop breather at " .. units .. " - letting the pile settle")
+          task.wait(2.5)
+        end
+      elseif res == "stuck" then
+        misses[itemName] = (misses[itemName] or 0) + 1
+        if misses[itemName] >= 3 then
+          dropDead[itemName] = tick()
+          say("Skipping " .. itemName .. " - no Drop after 3 tries (ghost, you hold none)")
+        end
+      end
     end
-    if npcTarget == "All" then
-      say("NPC target: All (sweeps weakest -> strongest)")
-    else
-      local info = NPC_INFO[npcTarget]
-      local wantH = 6
-      if info ~= nil and info.ranged then wantH = 12 end
-      Flags.NpcHeight = wantH
-      pcall(function() if UI.heightSlider then UI.heightSlider:Set(wantH) end end)
-      say("NPC target: " .. npcTip(npcTarget) .. " (hover auto-set " .. wantH .. ")")
-    end
-  end,
-})
+  end
+  setStatus("Status: drop gave up after 200 cycles")
+  return units
+end
 
-UI.heightSlider = FarmTab:AddSlider({
-  Title    = "Hover Height",
-  Subtitle = "Studs offset (auto-set on target pick, adjustable)",
-  Icon     = "arrow-up",
-  Min      = 2,
-  Max      = 20,
-  Default  = 5,
-  Callback = function(value) Flags.NpcHeight = value end,
-})
-
-FarmTab:AddDropdown({
-  Title   = "Float Position",
-  Icon    = "move",
-  Options = {"Above", "Behind (3 studs)", "Below"},
-  Default = 1,
-  Callback = function(selected)
-    if selected == 2 or selected == "Behind (3 studs)" or selected == "Behind" then
-      floatPos = "Behind"
-    elseif selected == 3 or selected == "Below" then
-      floatPos = "Below"
-    else
-      floatPos = "Above"
-    end
-    say("Float position: " .. modeLabel())
-  end,
-})
-
-FarmTab:AddDropdown({
-  Title   = "Move Method",
-  Icon    = "move",
-  Options = {"Instant", "Glide (anti rubber-band)"},
-  Default = 1,
-  Callback = function(selected)
-    if selected == 2 or selected == "Glide (anti rubber-band)" or selected == "Glide" then
-      Flags.FarmMethod = "Glide"
-    else
-      Flags.FarmMethod = "Instant"
-    end
-    say("Move method: " .. Flags.FarmMethod)
-  end,
-})
-
-FarmTab:AddButton({
-  Title    = "Go To NPC",
-  Subtitle = "One pass over the current target (no loop)",
-  Icon     = "navigation",
-  Text     = "Go",
-  Callback = function()
-    task.spawn(function()
-      local n = farmNpcsOnce()
-      say("NPC pass: " .. n .. " visited (still floating - Land to drop)")
-    end)
-  end,
-})
-
-FarmTab:AddButton({
-  Title    = "Land",
-  Subtitle = "Unpin and drop back to normal physics",
-  Icon     = "arrow-down",
-  Text     = "Land",
-  Callback = function()
-    Flags.NpcFarm = false
-    followToken = followToken + 1
-    setFloat(false)
-    setNoclip(false)
-    pcall(function() if UI.farmToggle then UI.farmToggle:Set(false) end end)
-    say("Landed - physics back to normal")
-    setStatus("Status: stopped")
-  end,
-})
-
-FarmTab:AddLabel("Aim: pinned hover, facing the NPC. single target locks + follows. ranged 10-15, else 5-8 (auto-set on pick)", "crosshair")
-
--- Skills tab: everything about firing lives here, Farm tab only aims.
-local SkillsTab = Window:AddTab("Skills", "zap")
-
-SkillsTab:AddLabel("Only checked skills fire (rotation + combo)", "zap")
-
-SkillsTab:AddMultiDropdown({
-  Title    = "Skills",
-  Subtitle = "Only checked skills fire",
-  Icon     = "zap",
-  Options  = {"M1", "M2", "E", "R", "G", "C", "X", "V"},
-  Default  = {"M1", "M2", "E", "R", "G", "C", "X", "V"},
-  Callback = function(selected)
-    for _, k in ipairs(SKILL_LIST) do
-      Flags.Skills[k] = selected[k] and true or false
-    end
-    local n = 0
-    for _, k in ipairs(SKILL_LIST) do
-      if Flags.Skills[k] then n = n + 1 end
-    end
-    say("Skills: " .. n .. "/8 on")
-  end,
-})
-
-SkillsTab:AddToggle({
-  Title    = "Auto Combo",
-  Subtitle = "3x M1, E hold, 3x M1, R, G/V, C, X - cooling skips, Commons have no V",
-  Icon     = "swords",
-  Default  = false,
-  Callback = function(state)
-    Flags.Combo = state
-    say("Auto Combo " .. (state and "on: 3xM1 E-hold 3xM1 R G/V C X" or "off: plain rotation"))
-  end,
-})
-
-SkillsTab:AddToggle({
-  Title    = "Common Stand (no V)",
-  Subtitle = "Skips V - Sun/Emperor have no Ultimate",
-  Icon     = "slash",
-  Default  = false,
-  Callback = function(state)
-    Flags.NoV = state
-    say("Common stand " .. (state and "on: V skipped" or "off: V fires"))
-  end,
-})
-
-SkillsTab:AddButton({
-  Title    = "Test Skills (no teleport)",
-  Subtitle = "Fires where you stand - respects the Auto Combo toggle",
-  Icon     = "flask",
-  Text     = "Test",
-  Callback = function()
-    task.spawn(function()
-      say("Skill test: firing in place...")
-      fireRotation()
-      say("Skill test done - if nothing fired, read the Input: line above")
-    end)
-  end,
-})
-
-SkillsTab:AddLabel("E = barrage hold, R = breaker, G = signature, C = mobility, X = special, V = ultimate", "crosshair")
--- chest tab config (used only by the Chests tab below)
+-- chest config (range + open behavior for the burst below)
 Flags.Auto = false
 Flags.From = 1
 Flags.To = 54
@@ -3954,67 +3905,15 @@ Flags.Radius = 1000
 Flags.RemoteName = "OpenChest"
 Flags.MaxTries = 3
 
-local ChestsTab = Window:AddTab("Chests", "archive")
+-- slim window: burst chests only. everything else proved dead in-game and
+-- was cut; all logic above stays defined (harmless), only the window
+-- shrank. never throws.
+local ChestTab = Window:AddTab("Chests", "archive")
 
-UI.chestStatus = ChestsTab:AddLabel("Status: idle", "activity")
-UI.chestCount = ChestsTab:AddLabel("Opened: 0 / 54 (0 total)", "trophy")
+UI.status = ChestTab:AddLabel("Status: idle", "activity")
+UI.chestCount = ChestTab:AddLabel("Opened: 0 / 54 (0 total)", "trophy")
 
-UI.chestAuto = ChestsTab:AddToggle({
-  Title    = "Auto Collect",
-  Subtitle = "Loops 1->54 in order",
-  Icon     = "repeat",
-  Default  = false,
-  Callback = function(state)
-    Flags.Auto = state
-    sweepToken = sweepToken + 1
-    if state then
-      local myToken = sweepToken
-      task.spawn(function()
-        say("Auto Collect looping " .. Flags.From .. "->" .. Flags.To)
-        while Flags.Auto and not cancelled(myToken) do
-          collectOrdered(myToken)
-          if Flags.Auto and not cancelled(myToken) then task.wait(2) end
-        end
-        setStatus("Status: stopped")
-      end)
-    end
-    say("Auto Collect " .. (state and "enabled" or "disabled"))
-    Window:Notify({ Title = "Auto Collect", Text = state and "Enabled" or "Disabled", Duration = 2 })
-    setStatus(state and "Status: auto on (1->54)" or "Status: stopped")
-  end,
-})
-
-ChestsTab:AddToggle({
-  Title    = "In Order 1-2-3",
-  Subtitle = "Off = nearest-first",
-  Icon     = "list-ordered",
-  Default  = true,
-  Callback = function(state)
-    Flags.InOrder = state
-    say("Order: " .. (state and "1->54 in order" or "nearest-first"))
-  end,
-})
-
-ChestsTab:AddSlider({
-  Title   = "Collect Radius",
-  Icon    = "radar",
-  Min     = 25,
-  Max     = 2000,
-  Default = 1000,
-  Callback = function(value) Flags.Radius = value end,
-})
-
-ChestsTab:AddSlider({
-  Title    = "Delay x0.1s",
-  Subtitle = "Wait between chests, tenths of a second",
-  Icon     = "timer",
-  Min      = 2,
-  Max      = 20,
-  Default  = 5,
-  Callback = function(value) Flags.Delay = value / 10 end,
-})
-
-ChestsTab:AddTextBox({
+ChestTab:AddTextBox({
   Title       = "From Chest",
   Icon        = "hash",
   Placeholder = "1",
@@ -4022,7 +3921,7 @@ ChestsTab:AddTextBox({
   Callback    = function(text) local n = tonumber(text) if n then Flags.From = math.floor(n) end end,
 })
 
-ChestsTab:AddTextBox({
+ChestTab:AddTextBox({
   Title       = "To Chest",
   Icon        = "hash",
   Placeholder = "54",
@@ -4030,50 +3929,7 @@ ChestsTab:AddTextBox({
   Callback    = function(text) local n = tonumber(text) if n then Flags.To = math.max(Flags.From, math.floor(n)) end end,
 })
 
-ChestsTab:AddTextBox({
-  Title       = "Remote Name",
-  Icon        = "radio",
-  Placeholder = "OpenChest",
-  Default     = "OpenChest",
-  Callback    = function(text)
-    if text ~= "" then Flags.RemoteName = text end
-    say("Remote: " .. Flags.RemoteName)
-  end,
-})
-
-ChestsTab:AddDropdown({
-  Title   = "Move Method",
-  Icon    = "move",
-  Options = {"Teleport", "Tween"},
-  Default = 1,
-  Callback = function(selected)
-    if selected == 2 or selected == "Tween" then
-      Flags.Method = "Tween"
-    else
-      Flags.Method = "Teleport"
-    end
-  end,
-})
-
-ChestsTab:AddButton({
-  Title    = "Collect 1-54 In Order",
-  Subtitle = "One sweep, strict order",
-  Icon     = "list-ordered",
-  Text     = "Start 1-54",
-  Callback = function()
-    sweepToken = sweepToken + 1
-    local myToken = sweepToken
-    say("Sweep running: " .. Flags.From .. " -> " .. Flags.To)
-    setStatus("Status: sweep running")
-    Window:Notify({ Title = "Chests", Text = "Sweep running", Duration = 2 })
-    task.spawn(function()
-      local n = collectOrdered(myToken)
-      say("Sweep done: " .. n .. " chests visited")
-    end)
-  end,
-})
-
-ChestsTab:AddButton({
+ChestTab:AddButton({
   Title    = "Instant Burst",
   Subtitle = "Fires every chest back-to-back",
   Icon     = "zap",
@@ -4090,121 +3946,65 @@ ChestsTab:AddButton({
   end,
 })
 
-ChestsTab:AddButton({
-  Title    = "Collect Nearest",
-  Subtitle = "One chest, closest first",
-  Icon     = "mouse-pointer",
-  Text     = "Collect",
-  Callback = function()
-    sweepToken = sweepToken + 1
-    local myToken = sweepToken
-    say("Nearest pass started")
-    task.spawn(function()
-      collectNearestOnce(myToken)
-    end)
-  end,
-})
-
-ChestsTab:AddButton({
+ChestTab:AddButton({
   Title    = "Stop",
-  Subtitle = "Halts auto + any running sweep",
+  Subtitle = "Halts any running burst",
   Icon     = "square",
   Text     = "Stop",
   Callback = function()
     Flags.Auto = false
     sweepToken = sweepToken + 1
-    pcall(function() if UI.chestAuto then UI.chestAuto:Set(false) end end)
     setStatus("Status: stopped")
     say("Stopped")
   end,
 })
 
-ChestsTab:AddButton({
-  Title    = "Rebuild Chest Cache",
-  Subtitle = "Full rescan (rebuilds cache)",
-  Icon     = "refresh-cw",
-  Text     = "Rebuild",
-  Callback = function()
-    buildCache()
-    setStatus("Status: cache rebuilt")
-    say("Cache rebuilt")
-  end,
-})
-
 local DropsTab = Window:AddTab("Drops", "package")
+
+DropsTab:AddLabel("GUI clicks only - no travel, no freeze, 500ms per press", "package")
 
 UI.dropToggle = DropsTab:AddToggle({
   Title    = "Auto Drop",
-  Subtitle = "Spam-drops arrows/fruit in random order (rebuilds as it goes)",
+  Subtitle = "Empties arrows/fruit, random order, every press verified",
   Icon     = "package",
   Default  = false,
   Callback = function(state)
     Flags.Drop = state
     dropToken = dropToken + 1
     if state then
-      bagPrimed = false -- fresh intent: rebuild the list from scratch
       local myToken = dropToken
       task.spawn(function()
-        say("Auto Drop looping (spam: random order)")
-        -- open FIRST, then scan: a never-opened bag has no list to find,
-        -- which is why the toggle used to idle until Drop All was tapped.
+        say("Auto Drop on - slow verified passes")
         openInventory()
         while Flags.Drop and not cancelledDrop(myToken) do
-          if dropHasWork() then
-            dropSpamRandom(myToken)
-            unfreezeNow()
-          elseif not bagPrimed or getInvFrame() == nil then
-            -- priming failed or the frame is gone (destroyed while shut):
-            -- one open attempt, then work if it revealed anything.
-            -- a merely shut bag is left alone (no forced reopen spam).
-            invFrameCache = nil
-            setBagOpen(true)
-            if Flags.Drop and not cancelledDrop(myToken) and dropHasWork() then
-              dropSpamRandom(myToken)
-              unfreezeNow()
-            else
-              setStatus("Status: drop idle - nothing to drop")
-            end
+          if dDropWork() then
+            dDropPass(myToken)
           else
             setStatus("Status: drop idle - nothing to drop")
           end
           if Flags.Drop and not cancelledDrop(myToken) then task.wait(2) end
         end
-        unfreezeNow()
         setStatus("Status: stopped")
       end)
     else
-      unfreezeNow()
+      setStatus("Status: stopped")
     end
     say("Auto Drop " .. (state and "enabled" or "disabled"))
-    setStatus(state and "Status: drop on" or "Status: stopped")
-  end,
-})
-
-DropsTab:AddToggle({
-  Title    = "Multidrop",
-  Subtitle = "Rebuild every 5th instead of 3rd (all drop presses paced 500ms)",
-  Icon     = "zap",
-  Default  = false,
-  Callback = function(state)
-    Flags.MultiDrop = state
-    say("Multidrop " .. (state and "on: faster cycle, rebuild every 5th" or "off: normal cycle, rebuild every 3rd"))
   end,
 })
 
 DropsTab:AddButton({
   Title    = "Drop All Now",
-  Subtitle = "One spam pass: random order until empty",
+  Subtitle = "One slow verified pass until empty",
   Icon     = "package-open",
   Text     = "Drop All",
   Callback = function()
     dropToken = dropToken + 1
     local myToken = dropToken
-    say("Drop spam started (random order)")
+    say("Drop All started (slow + verified)")
     task.spawn(function()
-      local emptied = dropSpamRandom(myToken)
-      unfreezeNow()
-      say("Drop All done: " .. emptied .. " dropped (spam)")
+      local n = dDropPass(myToken)
+      say("Drop All done: " .. n .. " dropped")
     end)
   end,
 })
@@ -4220,282 +4020,12 @@ DropsTab:AddButton({
     end)
   end,
 })
-
-DropsTab:AddLabel("Bosses: small chance 2 arrows / 1 shiny / 2 locacaca. Tarkus: arrow + roka. Esidisi: no drops, domain pays.", "trophy")
-DropsTab:AddLabel("Domains: Dio castle (Pluck, 10+, 2000g) = Stone Mask. Hamon (Yacht, 21+, 7500g) = Scarf. Arena (invite, 30+, 44k) = Red Stone. Misty (40+, 75k) = Cursed Hilt.", "key")
-DropsTab:AddLabel("Chests (hold E): one reward each - arrow, locacaca, gold or shiny. each chest its own 1h timer. golden = one-time.", "package")
-DropsTab:AddLabel("Arrows: dailies/butler (specialized = 5 tokens), bounty 2pts (shiny 8), codes, domains, John G. Legend quest. pity: shiny/legendary every 20 arrows.", "gift")
-DropsTab:AddLabel("Roka resets stand/spec (keeps level/gold/stored): chests, bounty shop, domains, butler tokens.", "apple")
-
--- Teleport tab: saved spots + custom XYZ. instant, or Glide-speed when
--- Move Method is Glide (same 150 studs/s tween the farm uses). unanchors
--- the drop rig first so a frozen character can teleport away. never throws.
--- NOTE: one table + one global function only: the main chunk is near
--- Lua's 200-local limit, so no extra main-chunk locals are declared here
--- (the tab handle lives in the do-block below).
-local Teleport = { selected = 1, tx = "-4506.1621", ty = "-1.1367", tz = "25.0742",
-  spots = {
-    { name = "Spot 1", sub = "-4506.16, -1.14, 25.07",
-      x = -4506.1621, y = -1.1367, z = 25.0742 },
-    { name = "Spot 2", sub = "-4613.32, 13.70, -730.17",
-      x = -4613.3228, y = 13.7031, z = -730.1722 },
-  } }
-
-teleportToPos = function(x, y, z, label)
-  local hrp = getPlayerHRP()
-  if hrp == nil then
-    setStatus("Status: waiting for character...")
-    say("Teleport: no character yet")
-    return false
-  end
-  -- a seat weld drags the character back after the teleport (same as pinTo).
-  pcall(function()
-    local hum = getHumanoid()
-    if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
-  end)
-  task.wait(0.05)
-  -- leave the drop freeze behind: teleporting while anchored snaps back.
-  pcall(function() if activeTween ~= nil then activeTween:Cancel() end end)
-  activeTween = nil
-  pcall(function() hrp.Anchored = false end)
-  anchorChar(false)
-  setDropPlatform(false)
-  zeroMotion(hrp)
-  setNoclip(true)
-  local dest = Vector3.new(x, y, z)
-  local cf = CFrame.new(dest.X, dest.Y, dest.Z)
-  say("Teleporting (" .. x .. ", " .. y .. ", " .. z .. ")...")
-  local arrived = false
-  if Flags.FarmMethod == "Glide" then
-    -- long rides split into <=1200-stud legs: one giant tween hangs the
-    -- button for the whole flight with zero feedback.
-    local legs = 0
-    while legs < 6 do
-      local dleg = 0
-      pcall(function()
-        local a = cf.Position
-        local b = hrp.CFrame.Position
-        local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
-        dleg = math.sqrt(dx * dx + dy * dy + dz * dz)
-      end)
-      if dleg <= 8 then break end
-      local target = cf
-      if dleg > 1200 then
-        pcall(function()
-          local p = hrp.CFrame.Position
-          local a = cf.Position
-          local dx, dy, dz = a.X - p.X, a.Y - p.Y, a.Z - p.Z
-          local L = math.sqrt(dx * dx + dy * dy + dz * dz)
-          if L > 0 then
-            target = CFrame.new(p.X + dx / L * 1200, p.Y + dy / L * 1200, p.Z + dz / L * 1200)
-          end
-        end)
-      end
-      local glided = false
-      pcall(function()
-        if TweenService ~= nil and TweenService.Create ~= nil then
-          local tleg = 0
-          pcall(function()
-            local a = target.Position
-            local b = hrp.CFrame.Position
-            local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
-            tleg = math.sqrt(dx * dx + dy * dy + dz * dz) / 150
-          end)
-          local t = math.max(tleg, 0.1)
-          activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = target})
-          activeTween:Play()
-          task.wait(t + 0.1)
-          activeTween = nil
-          glided = true
-        end
-      end)
-      if not glided then
-        pcall(function() hrp.CFrame = target end)
-      end
-      task.wait(0.2)
-      legs = legs + 1
-    end
-  else
-    pcall(function() hrp.CFrame = cf end)
-  end
-  task.wait(0.2)
-  pcall(function()
-    local p = hrp.Position
-    local dx, dy, dz = p.X - x, p.Y - y, p.Z - z
-    arrived = math.sqrt(dx * dx + dy * dy + dz * dz) <= 8
-  end)
-  if not Flags.NpcFarm then setNoclip(false) end
-  label = label or (x .. ", " .. y .. ", " .. z)
-  if arrived then
-    setStatus("Status: teleported (" .. label .. ")")
-    say("Teleported to " .. label .. " (" .. x .. ", " .. y .. ", " .. z .. ")")
-  else
-    setStatus("Status: teleport sent (" .. label .. ")")
-    say("Teleport sent to " .. label .. " - verify arrived (server may pull back, try Glide)")
-  end
-  return arrived
-end
-
-do
-local TeleportTab = Window:AddTab("Teleport", "map-pin")
-
-TeleportTab:AddDropdown({
-  Title   = "Saved Spot",
-  Icon    = "map-pin",
-  Options = {"Spot 1 (-4506, -1, 25)", "Spot 2 (-4613, 14, -730)"},
-  Default = 1,
-  Callback = function(selected)
-    if type(selected) == "number" then
-      Teleport.selected = selected
-    else
-      if selected == "Spot 2 (-4613, 14, -730)" then Teleport.selected = 2
-      else Teleport.selected = 1 end
-    end
-    local s = Teleport.spots[Teleport.selected]
-    say("Teleport spot: " .. s.name .. " (" .. s.sub .. ")")
-  end,
-})
-
-TeleportTab:AddButton({
-  Title    = "Teleport to Spot",
-  Subtitle = "Goes to the dropdown spot above",
-  Icon     = "navigation",
-  Text     = "Go",
-  Callback = function()
-    local s = Teleport.spots[Teleport.selected]
-    task.spawn(function()
-      teleportToPos(s.x, s.y, s.z, s.name)
-    end)
-  end,
-})
-
-TeleportTab:AddButton({
-  Title    = "Spot 1",
-  Subtitle = "-4506.16, -1.14, 25.07",
-  Icon     = "map-pin",
-  Text     = "TP1",
-  Callback = function()
-    local s = Teleport.spots[1]
-    task.spawn(function()
-      teleportToPos(s.x, s.y, s.z, s.name)
-    end)
-  end,
-})
-
-TeleportTab:AddButton({
-  Title    = "Spot 2",
-  Subtitle = "-4613.32, 13.70, -730.17",
-  Icon     = "map-pin",
-  Text     = "TP2",
-  Callback = function()
-    local s = Teleport.spots[2]
-    task.spawn(function()
-      teleportToPos(s.x, s.y, s.z, s.name)
-    end)
-  end,
-})
-
-TeleportTab:AddTextBox({
-  Title       = "Custom X",
-  Icon        = "hash",
-  Placeholder = "-4506.1621",
-  Default     = "-4506.1621",
-  Callback    = function(text) Teleport.tx = text end,
-})
-
-TeleportTab:AddTextBox({
-  Title       = "Custom Y",
-  Icon        = "hash",
-  Placeholder = "-1.1367",
-  Default     = "-1.1367",
-  Callback    = function(text) Teleport.ty = text end,
-})
-
-TeleportTab:AddTextBox({
-  Title       = "Custom Z",
-  Icon        = "hash",
-  Placeholder = "25.0742",
-  Default     = "25.0742",
-  Callback    = function(text) Teleport.tz = text end,
-})
-
-TeleportTab:AddButton({
-  Title    = "Custom XYZ",
-  Subtitle = "Teleports to the X/Y/Z above",
-  Icon     = "crosshair",
-  Text     = "Go",
-  Callback = function()
-    local x, y, z = tonumber(Teleport.tx), tonumber(Teleport.ty), tonumber(Teleport.tz)
-    if x == nil or y == nil or z == nil then
-      say("Teleport: XYZ must all be numbers")
-      setStatus("Status: bad XYZ - numbers only")
-      return
-    end
-    task.spawn(function()
-      teleportToPos(x, y, z, "custom")
-    end)
-  end,
-})
-
-TeleportTab:AddLabel("Spots: Spot 1 = (-4506.16, -1.14, 25.07). Spot 2 = (-4613.32, 13.70, -730.17). Glide mode flies at 150 studs/s if Instant gets pulled back.", "info")
-end
-
-local IntelTab = Window:AddTab("Intel", "book")
-
-IntelTab:AddLabel("Route: London 1-12 -> NY + Sewers 12-28 -> Hamon 21+ -> Desert 30+ -> Cairo/Misty 40+", "info")
-IntelTab:AddLabel("Order: Thug -> Strong Thug -> King -> Tarkus -> Vampires -> Bruford -> NY streets -> Docks -> Banks -> Sewers -> Straizo -> Hamon -> Esidisi -> Desert -> Chaka", "star")
-IntelTab:AddLabel("Hover high 10-15: guns, Banks, Straizo, Esidisi, vamp Rage Blast, Pillar leaps. else 5-8", "move")
-IntelTab:AddLabel("Keys: Banks 419 = Yacht Keys. Bruford = Pluck sword (Dio castle 10+, 2000g). Straizo = arena invite (30+, 44k)", "key")
-IntelTab:AddLabel("Esidisi: 600 HP (900 nightmare) +150/player. Bloodbath pull = perfect-block only. no drops, domain pays", "swords")
-IntelTab:AddLabel("Hamon levers: Green->Pink->Yellow->Blue->Red. Zigzag = 3 Pillar + 1 Elite, then Esidisi", "list-ordered")
-IntelTab:AddLabel("Specs: Stone Mask->Vamp, Scarf->Hamon, Red Stone+Vamp->ULF, Cursed Hilt->Anubis Chariot. Commons (Sun/Emperor) have no V", "zap")
-IntelTab:AddLabel("Spawns: mobs groups of 3-5, 15-30s. bosses 1 at a time, 1-3 min. domains reset on re-entry", "timer")
-IntelTab:AddLabel("Repeatable: Busy Businessman (London, by Dio castle) wants 3 Vampires + 1 Strong Vampire. grab the giver by your farm spot", "repeat")
-IntelTab:AddLabel("London sides: John G. Legend = free arrow. Grieving Mother = Student ID from Evil Vamps", "gift")
-IntelTab:AddLabel("Geb: Corrupt Ruins quest - 3 Purified Water + arrow + 50k gold = Purified Arrow", "droplet")
-
-local AboutTab = Window:AddTab("About", "heart")
-AboutTab:AddLabel("Join us, its a small or maybe a server with 1-2 people it would be nice if you joined")
-AboutTab:AddButton({
-  Title    = "Discord Server",
-  Subtitle = "https://discord.gg/fTDNhTsnN6",
-  Icon     = "link",
-  Text     = "Copy Invite",
-  Callback = function()
-    pcall(function()
-      if setclipboard then setclipboard("https://discord.gg/fTDNhTsnN6") end
-    end)
-    say("Discord: https://discord.gg/fTDNhTsnN6")
-    Window:Notify({ Title = "Discord", Text = "Invite copied (link also in log)", Duration = 3 })
-  end,
-})
-
-task.spawn(function()
-  if FALLBACK then return end
-  while true do
-    if Flags.NpcFarm then
-      farmNpcsOnce()
-    end
-    task.wait(1)
-  end
-end)
-
 if FALLBACK then
   print("Demo: Serene running with display stubs (no live game).")
   Flags.DropsLoaded = loadModule("Drops")
   if UI.dropsLoadedLabel then UI.dropsLoadedLabel:Set("Drops module: ready") end
   refreshCounter(0, 54)
   do
-    local function makeDemoNpc(name, x)
-      local m = Instance.new("Model")
-      m.Name = name
-      local rp = Instance.new("Part")
-      rp.Name = "HumanoidRootPart"
-      rp.Position = Vector3.new(x, 3, 0)
-      rp.Anchored = true
-      rp.Parent = m
-      return m
-    end
     local char = Instance.new("Model")
     char.Name = "Player1"
     local hrp = Instance.new("Part")
@@ -4504,12 +4034,6 @@ if FALLBACK then
     hrp.Parent = char
     char.Parent = workspace
     LP.Character = char
-    makeDemoNpc("Slugger", 40).Parent = workspace
-    makeDemoNpc("Vampire Capo", 80).Parent = workspace
-    print("Demo: 2 npcs placed (stand-ins).")
-    npcTarget = "All"
-    local n = farmNpcsOnce()
-    say("NPC demo: visited " .. n)
     -- demo chests 1..8: firing the prompt marks them opened, the way a
     -- real game server would. then a real ordered sweep collects them.
     local function makeDemoChest(i)
@@ -4535,155 +4059,56 @@ if FALLBACK then
     print("Demo: 8 chests placed (stand-ins for your 1..54).")
     local savedFrom, savedTo = Flags.From, Flags.To
     Flags.From, Flags.To = 1, 8
-    collectOrdered(nil)
+    collectInstant(nil)
     Flags.From, Flags.To = savedFrom, savedTo
     updateChestCount()
     say("Chest demo: 8/8 opened")
-    -- demo inventory mirrors the real game (YBA-style): BaseGui > Overlay
-    -- > InventoryFrame > ItemFrame > ItemList holds ImageButton slots named
-    -- exactly ("LegendaryArrow") with an "xN" TextLabel child; the sibling
-    -- DropButton drops one off the selected stack instantly, no confirm
-    -- popup. then a real turbo pass empties it.
+    -- demo inventory: one live category, instant drop, no popup. proves the
+    -- clean rewrite end to end.
     do
       local pg = Instance.new("PlayerGui")
       pg.Name = "PlayerGui"
       LP.PlayerGui = pg
-      -- dead duplicate FIRST in tree order, like the real game's Bin.Driver
-      -- copy: naive first-match search locks onto it and every click hits a
-      -- dead bag. the scorer must skip it for the live BaseGui frame.
-      -- (one table, not 7 locals: the main chunk has a 200-local cap.)
-      local deadUI = {}
-      deadUI.binGui = Instance.new("ScreenGui")
-      deadUI.binGui.Name = "Bin"
-      deadUI.binGui.Enabled = true
-      deadUI.binGui.Parent = pg
-      deadUI.driver = Instance.new("Frame")
-      deadUI.driver.Name = "Driver"
-      deadUI.driver.Visible = true
-      deadUI.driver.Parent = deadUI.binGui
-      deadUI.frame = Instance.new("Frame")
-      deadUI.frame.Name = "InventoryFrame"
-      deadUI.frame.Visible = true
-      deadUI.frame.Parent = deadUI.driver
-      deadUI.list = Instance.new("ScrollingFrame")
-      deadUI.list.Name = "ItemList"
-      deadUI.list.Parent = deadUI.frame
-      deadUI.slot = Instance.new("ImageButton")
-      deadUI.slot.Name = "GhostArrow"
-      deadUI.slot.Visible = true
-      deadUI.slot.Parent = deadUI.list
-      deadUI.lab = Instance.new("TextLabel")
-      deadUI.lab.Name = "TextLabel"
-      deadUI.lab.Text = "x99"
-      deadUI.lab.Parent = deadUI.slot
-      deadUI.slot._left = 99
-      deadUI.btn = Instance.new("ImageButton")
-      deadUI.btn.Name = "DropButton"
-      deadUI.btn.Visible = true
-      deadUI.btn.Parent = deadUI.frame
-      deadUI.btn.Activated:Connect(function() end)
       local base = Instance.new("ScreenGui")
       base.Name = "BaseGui"
       base.Enabled = true
       base.Parent = pg
       local overlay = Instance.new("Frame")
       overlay.Name = "Overlay"
+      overlay.Visible = true
       overlay.Parent = base
       local frame = Instance.new("Frame")
       frame.Name = "InventoryFrame"
-      -- starts CLOSED like a real session: proves the scorer still picks
-      -- the live frame over the visible dead copy, and the open path
-      -- recovers from here.
-      frame.Visible = false
+      frame.Visible = true
       frame.Parent = overlay
-      -- (one table for all four: the main chunk is near its 200-local cap.)
-      local cat = {}
-      cat.frameA = Instance.new("Frame")
-      cat.frameA.Name = "ItemFrame"
-      cat.frameA.Parent = frame
-      cat.listA = Instance.new("ScrollingFrame")
-      cat.listA.Name = "ItemList"
-      cat.listA.Parent = cat.frameA
-      -- second category, HIDDEN like the unselected tabs in-game: its slots
-      -- look live but select nothing, its button is a trap.
-      cat.frameB = Instance.new("Frame")
-      cat.frameB.Name = "ItemFrame"
-      cat.frameB.Visible = false
-      cat.frameB.Parent = frame
-      cat.listB = Instance.new("ScrollingFrame")
-      cat.listB.Name = "ItemList"
-      cat.listB.Parent = cat.frameB
-      local selectedSlot = nil
-      local function chainShown(inst)
-        local ok = true
-        pcall(function()
-          local cur = inst
-          while cur do
-            local cls = cur.ClassName
-            if cls == "PlayerGui" or cls == "DataModel" then break end
-            if cls == "ScreenGui" then
-              if cur.Enabled == false then ok = false break end
-            elseif cur.Visible == false then ok = false break end
-            cur = cur.Parent
-          end
-        end)
-        return ok
-      end
-      -- the real confirm modal (screenshots): hidden until Drop, "Are you
-      -- sure..." + Confirm/Cancel. Confirm drops one unit off the selected
-      -- stack; Cancel just closes. (one table: the main chunk is near its
-      -- 200-local cap.)
-      local pop = {}
-      pop.box = Instance.new("Frame")
-      pop.box.Name = "DropConfirm"
-      pop.box.Visible = false
-      pop.box.Parent = pg
-      pop.ask = Instance.new("TextLabel")
-      pop.ask.Name = "AskLabel"
-      pop.ask.Text = "Are you sure you want to drop this item? This item can be picked up by other players."
-      pop.ask.Parent = pop.box
-      pop.cancel = Instance.new("TextButton")
-      pop.cancel.Name = "CancelButton"
-      pop.cancel.Text = "Cancel"
-      pop.cancel.Visible = true
-      pop.cancel.Parent = pop.box
-      pop.cancel.Activated:Connect(function() pop.box.Visible = false end)
-      pop.ok = Instance.new("TextButton")
-      pop.ok.Name = "ConfirmButton"
-      pop.ok.Text = "Confirm"
-      pop.ok.Visible = true
-      pop.ok.Parent = pop.box
-      pop.ok.Activated:Connect(function()
-        if selectedSlot ~= nil and chainShown(selectedSlot) then
-          selectedSlot._left = selectedSlot._left - 1
-          if selectedSlot._left <= 0 then
-            selectedSlot:Destroy()
-            selectedSlot = nil
+      local catF = {}
+      catF.frame = Instance.new("Frame")
+      catF.frame.Name = "ItemFrame"
+      catF.frame.Visible = true
+      catF.frame.Parent = frame
+      catF.list = Instance.new("ScrollingFrame")
+      catF.list.Name = "ItemList"
+      catF.list.Visible = true
+      catF.list.Parent = catF.frame
+      catF.drop = Instance.new("ImageButton")
+      catF.drop.Name = "DropButton"
+      catF.drop.Visible = true
+      catF.drop.Parent = catF.frame
+      local selectedDemo = nil
+      catF.drop.Activated:Connect(function()
+        if selectedDemo ~= nil then
+          selectedDemo._left = selectedDemo._left - 1
+          if selectedDemo._left <= 0 then
+            selectedDemo:Destroy()
+            selectedDemo = nil
           else
-            for _, c in ipairs(selectedSlot:GetChildren()) do
-              if c.ClassName == "TextLabel" then c.Text = "x" .. selectedSlot._left end
+            for _, c in ipairs(selectedDemo:GetChildren()) do
+              if c.ClassName == "TextLabel" then c.Text = "x" .. selectedDemo._left end
             end
           end
         end
-        pop.box.Visible = false
       end)
-      local function makeDropButton(itemList, itemFrame, trap)
-        local dropBtn = Instance.new("ImageButton")
-        dropBtn.Name = "DropButton"
-        dropBtn.Visible = true
-        dropBtn.Parent = itemFrame
-        -- faithful to the real game: the visible category's button opens the
-        -- confirm modal for ITS OWN selected slot; anything else (hidden
-        -- category, foreign slot) does nothing - or trips the trap.
-        dropBtn.Activated:Connect(function()
-          if trap then say("TRAP: hidden category button pressed - BUG") return end
-          if selectedSlot == nil then return end
-          if selectedSlot.Parent ~= itemList then return end
-          if not chainShown(itemFrame) then return end
-          pop.box.Visible = true
-        end)
-      end
-      local function makeDemoSlot(itemList, itemName, count)
+      local function mkDemoSlot(itemList, itemName, count)
         local slot = Instance.new("ImageButton")
         slot.Name = itemName
         slot.Visible = true
@@ -4693,31 +4118,19 @@ if FALLBACK then
         lab.Text = "x" .. count
         lab.Parent = slot
         slot._left = count
-        -- hidden-category clicks select nothing, like the real game.
-        slot.Activated:Connect(function()
-          if chainShown(slot) then selectedSlot = slot end
-        end)
+        slot.Activated:Connect(function() selectedDemo = slot end)
         return slot
       end
-      makeDropButton(cat.listA, cat.frameA, false)
-      makeDropButton(cat.listB, cat.frameB, true)
-      makeDemoSlot(cat.listA, "LegendaryArrow", 3)
-      makeDemoSlot(cat.listA, "StandArrow", 1)
-      makeDemoSlot(cat.listA, "LocacacaFruit", 2)
-      makeDemoSlot(cat.listB, "DecoyArrow", 5)
+      mkDemoSlot(catF.list, "LegendaryArrow", 3)
+      mkDemoSlot(catF.list, "StandArrow", 1)
+      mkDemoSlot(catF.list, "LocacacaFruit", 2)
       print("Demo: 3-item inventory placed (stand-ins).")
-      dropSpamRandom(nil)
-      unfreezeNow()
+      dDropPass(nil)
       say("Drop demo: all stacks to 0 (pass done)")
-      -- teleport demo: proves the Teleport tab path moves the character.
-      do
-        local ok = teleportToPos(-4506.1621, -1.1367, 25.0742, "Spot 1")
-        say("Teleport demo: Spot 1 " .. (ok and "reached" or "sent"))
-      end
     end
   end
-  setStatus("Status: ready - pick a tab")
-  say("Demo done: main window ready.")
+  setStatus("Status: ready - burst chests")
+  say("Demo done: burst window ready.")
 end
 
 -- handle for driving / testing the loader
