@@ -2332,8 +2332,29 @@ local function findItemSlotIn(container, itemName, preAll)
   local function isClickable(d)
     return d.ClassName == "TextButton" or d.ClassName == "ImageButton"
   end
-  -- pass 1a: exact own-text on clickables
+  -- visible-first: only one category container shows at a time (screenshots
+  -- prove it: one detail panel + one grid). a hidden category holds
+  -- live-looking slots whose clicks select nothing, so visible containers
+  -- win every pass; hidden ones stay as the fallback (a shut live bag must
+  -- still scan for priming).
+  local function visChainOk(d)
+    local ok = true
+    pcall(function()
+      local cur = d
+      while cur ~= nil and cur ~= container do
+        if cur.Visible == false then ok = false break end
+        cur = cur.Parent
+      end
+    end)
+    return ok
+  end
+  local visCands = {}
   for _, d in ipairs(cands) do
+    if visChainOk(d) then visCands[#visCands + 1] = d end
+  end
+  local function runPasses(list)
+  -- pass 1a: exact own-text on clickables
+  for _, d in ipairs(list) do
     if isClickable(d) then
       for _, t in ipairs(ownNorms(d)) do
         if t ~= "" and t == want then return d, parseSlotCount(d) end
@@ -2343,7 +2364,7 @@ local function findItemSlotIn(container, itemName, preAll)
   -- pass 1b: exact own-text on frames (TextLabels skipped: a nested label
   -- match must resolve to its slot frame in 1c, clicking the bare label
   -- does nothing)
-  for _, d in ipairs(cands) do
+  for _, d in ipairs(list) do
     if not isClickable(d) and d.ClassName ~= "TextLabel" then
       for _, t in ipairs(ownNorms(d)) do
         if t ~= "" and t == want then return d, parseSlotCount(d) end
@@ -2351,7 +2372,7 @@ local function findItemSlotIn(container, itemName, preAll)
     end
   end
   -- pass 1c: exact child-label text (slot frame named "Slot1")
-  for _, d in ipairs(cands) do
+  for _, d in ipairs(list) do
     for _, t in ipairs(childLabelNorms(d)) do
       if t ~= "" and t == want then return d, parseSlotCount(d) end
     end
@@ -2360,25 +2381,35 @@ local function findItemSlotIn(container, itemName, preAll)
   -- name; never the reverse, so a bare "Arrow" label can never shadow a
   -- real "Shiny Arrow" slot.
   if #want >= 4 then
-    for _, d in ipairs(cands) do
+    for _, d in ipairs(list) do
       if isClickable(d) then
         for _, t in ipairs(ownNorms(d)) do
           if t ~= "" and string.find(t, want, 1, true) then return d, parseSlotCount(d) end
         end
       end
     end
-    for _, d in ipairs(cands) do
+    for _, d in ipairs(list) do
       if not isClickable(d) and d.ClassName ~= "TextLabel" then
         for _, t in ipairs(ownNorms(d)) do
           if t ~= "" and string.find(t, want, 1, true) then return d, parseSlotCount(d) end
         end
       end
     end
-    for _, d in ipairs(cands) do
+    for _, d in ipairs(list) do
       for _, t in ipairs(childLabelNorms(d)) do
         if t ~= "" and string.find(t, want, 1, true) then return d, parseSlotCount(d) end
       end
     end
+  end
+  return nil
+  end
+  do
+    local s, c = runPasses(visCands)
+    if s then return s, c end
+  end
+  do
+    local s, c = runPasses(cands)
+    if s then return s, c end
   end
   return nil
 end
@@ -2656,6 +2687,65 @@ function DropDiag.hiddenButtonForSlot(slot)
     if b then return b end
     pcall(function() cur = cur.Parent end)
     guard = guard + 1
+  end
+  return nil
+end
+-- the game's real drop confirm (screenshots prove it): a modal popup saying
+-- "Are you sure you want to drop this item?..." with Confirm/Cancel. finds
+-- the visible Confirm button sharing that popup. never throws.
+function DropDiag.popupConfirm()
+  local pg = getPlayerGui()
+  if not pg then return nil end
+  local all = nil
+  pcall(function() all = pg:GetDescendants() end)
+  if not all then return nil end
+  for _, d in ipairs(all) do
+    if d.ClassName == "TextLabel" then
+      local t = ""
+      pcall(function() t = string.lower(tostring(d.Text or "")) end)
+      if string.find(t, "sure you want to drop", 1, true) then
+        local root = nil
+        pcall(function() root = d.Parent end)
+        local guard = 0
+        while root ~= nil and guard < 8 do
+          local cls = ""
+          pcall(function() cls = tostring(root.ClassName) end)
+          if cls == "PlayerGui" or cls == "DataModel" then break end
+          local inner = nil
+          pcall(function() inner = root:GetDescendants() end)
+          if inner then
+            for _, b in ipairs(inner) do
+              local bc = b.ClassName
+              if bc == "TextButton" or bc == "ImageButton" then
+                local bt = ""
+                pcall(function() bt = string.lower(tostring(b.Text or "")) end)
+                local bn = ""
+                pcall(function() bn = string.lower(tostring(b.Name or "")) end)
+                if string.find(bt, "confirm", 1, true) or bn == "confirm" or bn == "yes" then
+                  local vis = true
+                  pcall(function()
+                    if b.Visible == false then vis = false return end
+                    local c2 = b.Parent
+                    local g2 = 0
+                    while c2 ~= nil and g2 < 12 do
+                      local cc = c2.ClassName
+                      if cc == "PlayerGui" or cc == "DataModel" then break end
+                      if c2.Visible == false then vis = false break end
+                      c2 = c2.Parent
+                      g2 = g2 + 1
+                    end
+                  end)
+                  if vis then return b end
+                end
+              end
+            end
+          end
+          pcall(function() root = root.Parent end)
+          guard = guard + 1
+        end
+        return nil
+      end
+    end
   end
   return nil
 end
@@ -2992,7 +3082,8 @@ local function dropUnitOnce(itemName, myToken)
   -- leftover confirmation first, then Drop + a fast poll for the popup.
   -- one snapshot serves both the pre-confirm and the Drop lookup.
   local frameB, snapB = snapshotFrame()
-  local preConfirm = findConfirmButton(nil, frameB, snapB)
+  local preConfirm = DropDiag.popupConfirm()
+  if not preConfirm then preConfirm = findConfirmButton(nil, frameB, snapB) end
   if not preConfirm then preConfirm = findYesNoButton() end
   if preConfirm then
     clickGui(preConfirm)
@@ -3040,7 +3131,8 @@ local function dropUnitOnce(itemName, myToken)
       pressBackspace()
       task.wait(wClick)
       local frameBk = getInvFrame()
-      local bkConfirm = findConfirmFast(frameBk, nil)
+      local bkConfirm = DropDiag.popupConfirm()
+      if not bkConfirm then bkConfirm = findConfirmFast(frameBk, nil) end
       if not bkConfirm then bkConfirm = findConfirmButton(nil, frameBk, nil) end
       if bkConfirm then
         clickGui(bkConfirm)
@@ -3080,7 +3172,8 @@ local function dropUnitOnce(itemName, myToken)
     if cancelledDrop(myToken) then return "stopped" end
     if i % 5 == 1 then holdDropSpot() end
     local frameC = getInvFrame()
-    confirmBtn = findConfirmFast(frameC, dropBtn)
+    confirmBtn = DropDiag.popupConfirm()
+    if not confirmBtn then confirmBtn = findConfirmFast(frameC, dropBtn) end
     if not confirmBtn then confirmBtn = findYesNoButton() end
     if not confirmBtn and i % 3 == 1 then
       local snapC = nil
@@ -3128,7 +3221,8 @@ local function dropUnitOnce(itemName, myToken)
   task.wait(pollW)
   do
     local frameK = getInvFrame()
-    local kb = findConfirmFast(frameK, dropBtn)
+    local kb = DropDiag.popupConfirm()
+    if not kb then kb = findConfirmFast(frameK, dropBtn) end
     if not kb then kb = findConfirmButton(dropBtn, frameK, nil) end
     if not kb then kb = findYesNoButton() end
     if kb then
@@ -4386,30 +4480,65 @@ if FALLBACK then
       -- recovers from here.
       frame.Visible = false
       frame.Parent = overlay
-      local itemFrameA = Instance.new("Frame")
-      itemFrameA.Name = "ItemFrame"
-      itemFrameA.Parent = frame
-      local itemListA = Instance.new("ScrollingFrame")
-      itemListA.Name = "ItemList"
-      itemListA.Parent = itemFrameA
-      local itemFrameB = Instance.new("Frame")
-      itemFrameB.Name = "ItemFrame"
-      itemFrameB.Parent = frame
-      local itemListB = Instance.new("ScrollingFrame")
-      itemListB.Name = "ItemList"
-      itemListB.Parent = itemFrameB
+      -- (one table for all four: the main chunk is near its 200-local cap.)
+      local cat = {}
+      cat.frameA = Instance.new("Frame")
+      cat.frameA.Name = "ItemFrame"
+      cat.frameA.Parent = frame
+      cat.listA = Instance.new("ScrollingFrame")
+      cat.listA.Name = "ItemList"
+      cat.listA.Parent = cat.frameA
+      -- second category, HIDDEN like the unselected tabs in-game: its slots
+      -- look live but select nothing, its button is a trap.
+      cat.frameB = Instance.new("Frame")
+      cat.frameB.Name = "ItemFrame"
+      cat.frameB.Visible = false
+      cat.frameB.Parent = frame
+      cat.listB = Instance.new("ScrollingFrame")
+      cat.listB.Name = "ItemList"
+      cat.listB.Parent = cat.frameB
       local selectedSlot = nil
-      local function makeDropButton(itemList, itemFrame)
-        local dropBtn = Instance.new("ImageButton")
-        dropBtn.Name = "DropButton"
-        dropBtn.Visible = true
-        dropBtn.Parent = itemFrame
-        -- faithful to the real game: each category button only drops ITS
-        -- OWN selected slot. a press with another category's slot selected
-        -- does nothing - the bug the scoped search fixes.
-        dropBtn.Activated:Connect(function()
-          if selectedSlot == nil then return end
-          if selectedSlot.Parent ~= itemList then return end
+      local function chainShown(inst)
+        local ok = true
+        pcall(function()
+          local cur = inst
+          while cur do
+            local cls = cur.ClassName
+            if cls == "PlayerGui" or cls == "DataModel" then break end
+            if cls == "ScreenGui" then
+              if cur.Enabled == false then ok = false break end
+            elseif cur.Visible == false then ok = false break end
+            cur = cur.Parent
+          end
+        end)
+        return ok
+      end
+      -- the real confirm modal (screenshots): hidden until Drop, "Are you
+      -- sure..." + Confirm/Cancel. Confirm drops one unit off the selected
+      -- stack; Cancel just closes. (one table: the main chunk is near its
+      -- 200-local cap.)
+      local pop = {}
+      pop.box = Instance.new("Frame")
+      pop.box.Name = "DropConfirm"
+      pop.box.Visible = false
+      pop.box.Parent = pg
+      pop.ask = Instance.new("TextLabel")
+      pop.ask.Name = "AskLabel"
+      pop.ask.Text = "Are you sure you want to drop this item? This item can be picked up by other players."
+      pop.ask.Parent = pop.box
+      pop.cancel = Instance.new("TextButton")
+      pop.cancel.Name = "CancelButton"
+      pop.cancel.Text = "Cancel"
+      pop.cancel.Visible = true
+      pop.cancel.Parent = pop.box
+      pop.cancel.Activated:Connect(function() pop.box.Visible = false end)
+      pop.ok = Instance.new("TextButton")
+      pop.ok.Name = "ConfirmButton"
+      pop.ok.Text = "Confirm"
+      pop.ok.Visible = true
+      pop.ok.Parent = pop.box
+      pop.ok.Activated:Connect(function()
+        if selectedSlot ~= nil and chainShown(selectedSlot) then
           selectedSlot._left = selectedSlot._left - 1
           if selectedSlot._left <= 0 then
             selectedSlot:Destroy()
@@ -4419,6 +4548,23 @@ if FALLBACK then
               if c.ClassName == "TextLabel" then c.Text = "x" .. selectedSlot._left end
             end
           end
+        end
+        pop.box.Visible = false
+      end)
+      local function makeDropButton(itemList, itemFrame, trap)
+        local dropBtn = Instance.new("ImageButton")
+        dropBtn.Name = "DropButton"
+        dropBtn.Visible = true
+        dropBtn.Parent = itemFrame
+        -- faithful to the real game: the visible category's button opens the
+        -- confirm modal for ITS OWN selected slot; anything else (hidden
+        -- category, foreign slot) does nothing - or trips the trap.
+        dropBtn.Activated:Connect(function()
+          if trap then say("TRAP: hidden category button pressed - BUG") return end
+          if selectedSlot == nil then return end
+          if selectedSlot.Parent ~= itemList then return end
+          if not chainShown(itemFrame) then return end
+          pop.box.Visible = true
         end)
       end
       local function makeDemoSlot(itemList, itemName, count)
@@ -4431,14 +4577,18 @@ if FALLBACK then
         lab.Text = "x" .. count
         lab.Parent = slot
         slot._left = count
-        slot.Activated:Connect(function() selectedSlot = slot end)
+        -- hidden-category clicks select nothing, like the real game.
+        slot.Activated:Connect(function()
+          if chainShown(slot) then selectedSlot = slot end
+        end)
         return slot
       end
-      makeDropButton(itemListA, itemFrameA)
-      makeDropButton(itemListB, itemFrameB)
-      makeDemoSlot(itemListA, "LegendaryArrow", 3)
-      makeDemoSlot(itemListA, "StandArrow", 1)
-      makeDemoSlot(itemListB, "LocacacaFruit", 2)
+      makeDropButton(cat.listA, cat.frameA, false)
+      makeDropButton(cat.listB, cat.frameB, true)
+      makeDemoSlot(cat.listA, "LegendaryArrow", 3)
+      makeDemoSlot(cat.listA, "StandArrow", 1)
+      makeDemoSlot(cat.listA, "LocacacaFruit", 2)
+      makeDemoSlot(cat.listB, "DecoyArrow", 5)
       print("Demo: 3-item inventory placed (stand-ins).")
       dropSpamRandom(nil)
       say("Drop demo: all stacks to 0 (pass done)")
