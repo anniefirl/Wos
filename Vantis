@@ -2096,47 +2096,14 @@ end
 -- so a server pull never turns into a fall.
 local lastPinTime = 0
 
--- full freeze: one CFrame set to the spot when far, then anchor the whole
--- rig + PlatformStand. skipped when already held at the spot. if the set is
--- rejected the player simply stays (and drops) where they stand - the hold
--- loop then does nothing instead of fighting the server. never throws.
+-- drops happen wherever the player already stands: no travel, no anchor,
+-- no PlatformStand. (the old fly-then-anchor desynced and fell; GUI drops
+-- don't care about position, so the rig is simply left alone.) returns the
+-- root for the nil-check. never throws.
 local function freezeAtDropSpot()
   local hrp = chestHRP()
   if not hrp then return nil end
-  Flags.DropSpotHeld = false -- fresh attempt; set true only on arrival.
-  local held = false
-  pcall(function()
-    if hrp.Anchored == true and hrp.Position ~= nil then
-      local dx = hrp.Position.X - DropSpotX
-      local dy = hrp.Position.Y - DropSpotY
-      local dz = hrp.Position.Z - DropSpotZ
-      held = math.sqrt(dx * dx + dy * dy + dz * dz) < 3
-    end
-  end)
-  if held then
-    pcall(function() hrp.Anchored = true end)
-    anchorChar(true)
-    setDropPlatform(true)
-    Flags.DropSpotHeld = true
-    return hrp
-  end
-  if not glideToDropSpot() then
-    say("Drop spot rejected - dropping where you stand")
-  end
-  zeroMotion(hrp)
-  pcall(function()
-    local char = LP and LP.Character or nil
-    if char ~= nil then
-      for _, d in ipairs(char:GetDescendants()) do
-        pcall(function()
-          d.AssemblyLinearVelocity = Vector3.zero
-          d.AssemblyAngularVelocity = Vector3.zero
-        end)
-      end
-    end
-  end)
-  pcall(function() hrp.Anchored = true end)
-  anchorChar(true)
+  Flags.DropSpotHeld = false
   return hrp
 end
 
@@ -2334,6 +2301,33 @@ local function findItemSlotIn(container, itemName, preAll)
   local cands = {}
   for _, d in ipairs(all) do
     if isSlotClass(d) then cands[#cands + 1] = d end
+  end
+  -- skip dead copies: skin/template/example subtrees mirror the live list
+  -- (dead slot + dead button). grabbing the skin's slot makes the
+  -- nearest-ancestor walk press the skin's dead DropButton - clicks with no
+  -- drop in a live-looking bag. name-based only (never visibility: a shut
+  -- live bag reads hidden and must still scan).
+  do
+    local live = {}
+    for _, d in ipairs(cands) do
+      local dead = false
+      pcall(function()
+        local cur = d.Parent
+        while cur ~= nil and cur ~= container do
+          local n = string.lower(tostring(cur.Name or ""))
+          if string.find(n, "skin", 1, true) or string.find(n, "template", 1, true)
+            or string.find(n, "example", 1, true) or string.find(n, "sample", 1, true)
+            or string.find(n, "preview", 1, true) or string.find(n, "placeholder", 1, true)
+            or string.find(n, "_new", 1, true) then
+            dead = true
+            break
+          end
+          cur = cur.Parent
+        end
+      end)
+      if not dead then live[#live + 1] = d end
+    end
+    cands = live
   end
   local function isClickable(d)
     return d.ClassName == "TextButton" or d.ClassName == "ImageButton"
