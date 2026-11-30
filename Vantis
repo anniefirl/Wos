@@ -80,7 +80,7 @@ local floatPos = "Above" -- "Above" | "Behind" | "Below"
 local SKILL_LIST = {"M1", "M2", "E", "R", "G", "C", "X", "V"}
 
 local Flags = { Drop = false, NpcFarm = false, Combo = false, NoV = false,
-  MultiDrop = false,
+  MultiDrop = false, DropSpotHeld = false,
   DropsLoaded = false, NpcHeight = 5, FarmMethod = "Instant",
   Skills = { M1 = true, M2 = true, E = true, R = true,
     G = true, C = true, X = true, V = true } }
@@ -1990,12 +1990,11 @@ local function refreshInventory()
   return ok
 end
 
--- Drop travel: NO CFrame anywhere in the drop path (user: CFrame breaks
--- auto drop - use actual movement instead). the player FLIES to the drop
--- spot on real physics (Heartbeat steers assembly velocity at the spot,
--- plain Vector3 math, the CFrame API is never touched), pitched 50 degrees
--- via Orientation, then anchors. physics motion passes the checks that
--- snap back instant CFrame sets.
+-- Drop travel: single CFrame set, same as the Teleport tab - NO velocity
+-- flight. the Heartbeat steering desynced (client showed floating while the
+-- server kept the rig on the floor), so it is gone. if the server rejects
+-- the set, arrival fails and the caller anchors where the character
+-- actually stands - drops work from anywhere. never throws.
 local DropSpotX, DropSpotY, DropSpotZ = 298, 17, 207
 local DROP_PITCH_DEG = 50
 
@@ -2010,11 +2009,9 @@ local function zeroMotion(hrp)
   end)
 end
 
--- flight to the drop spot: seat-stand, noclip + PlatformStand on,
--- unanchored, zeroed, then REAL physics flight - each heartbeat points the
--- assembly velocity at the spot, so the server sees ordinary motion and
--- not a teleport. no Position/CFrame writes at all. returns true when
--- arrival verifies within 8 studs. never throws.
+-- hop to the drop spot: seat-stand, noclip + PlatformStand on, unanchored,
+-- zeroed, then ONE CFrame set (same as the Teleport tab). arrival verifies
+-- within 8 studs. never throws.
 local function glideToDropSpot()
   local hrp = chestHRP()
   if not hrp then return false end
@@ -2028,52 +2025,33 @@ local function glideToDropSpot()
   pcall(function() hrp.Anchored = false end)
   anchorChar(false)
   zeroMotion(hrp)
-  local target = nil
-  pcall(function() target = Vector3.new(DropSpotX, DropSpotY, DropSpotZ) end)
-  if target == nil then return false end
-  local dist = 0
+  -- one set, no flight. rejected sets fail arrival below and drop in place.
+  local ok = false
   pcall(function()
-    if hrp.Position ~= nil then dist = (target - hrp.Position).Magnitude end
+    hrp.CFrame = CFrame.new(DropSpotX, DropSpotY, DropSpotZ)
+    ok = true
   end)
-  if dist < 3 then return true end
-  -- velocity loop with an iteration cap: a heartbeat wait that never
-  -- yields (or a pinned spot) can never hang the thread. component math
-  -- only, so it runs on stock Lua too. never throws.
-  pcall(function()
-    if RunService == nil or RunService.Heartbeat == nil then return end
-    local hb = RunService.Heartbeat
-    if hb.Wait == nil then return end
-    local deadline = tick() + math.max(dist / 150, 2) + 5
-    local n = 0
-    while tick() < deadline and n < 2000 do
-      n = n + 1
-      local p = nil
-      pcall(function() p = hrp.Position end)
-      if p == nil then break end
-      local dx = target.X - p.X
-      local dy = target.Y - p.Y
-      local dz = target.Z - p.Z
-      local d = math.sqrt(dx * dx + dy * dy + dz * dz)
-      if d <= 3 then break end
-      local s = 150 / math.max(d, 0.001)
-      pcall(function()
-        hrp.AssemblyLinearVelocity = Vector3.new(dx * s, dy * s, dz * s)
-        hrp.AssemblyAngularVelocity = Vector3.zero
-        hrp.RotVelocity = Vector3.zero
-      end)
-      pcall(function() hb:Wait() end)
-    end
-  end)
-  zeroMotion(hrp)
+  if not ok then
+    Flags.DropSpotHeld = false
+    return false
+  end
+  task.wait(0.3)
   -- 50-degree tilt via Orientation (a plain Vector3 write, not CFrame).
   pcall(function()
     hrp.Orientation = Vector3.new(-DROP_PITCH_DEG, 0, 0)
   end)
   local d = nil
   pcall(function()
-    if hrp.Position ~= nil then d = (hrp.Position - target).Magnitude end
+    if hrp.Position ~= nil then
+      local dx = hrp.Position.X - DropSpotX
+      local dy = hrp.Position.Y - DropSpotY
+      local dz = hrp.Position.Z - DropSpotZ
+      d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    end
   end)
-  return d ~= nil and d <= 8
+  local arrived = d ~= nil and d <= 8
+  Flags.DropSpotHeld = arrived
+  return arrived
 end
 
 -- PlatformStand stops the humanoid controller from fighting the anchor
@@ -2116,13 +2094,14 @@ end
 -- so a server pull never turns into a fall.
 local lastPinTime = 0
 
--- full freeze: glide to the spot when far, then anchor the whole rig +
--- PlatformStand. skipped when already held at the spot. if the glide is
--- rejected the player simply anchors where they stand - drops still work.
--- never moves via CFrame - only the glide tween above. never throws.
+-- full freeze: one CFrame set to the spot when far, then anchor the whole
+-- rig + PlatformStand. skipped when already held at the spot. if the set is
+-- rejected the player simply stays (and drops) where they stand - the hold
+-- loop then does nothing instead of fighting the server. never throws.
 local function freezeAtDropSpot()
   local hrp = chestHRP()
   if not hrp then return nil end
+  Flags.DropSpotHeld = false -- fresh attempt; set true only on arrival.
   local held = false
   pcall(function()
     if hrp.Anchored == true and hrp.Position ~= nil then
@@ -2136,10 +2115,11 @@ local function freezeAtDropSpot()
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
     setDropPlatform(true)
+    Flags.DropSpotHeld = true
     return hrp
   end
   if not glideToDropSpot() then
-    say("Drop glide rejected - dropping where you stand")
+    say("Drop spot rejected - dropping where you stand")
   end
   zeroMotion(hrp)
   pcall(function()
@@ -2158,12 +2138,13 @@ local function freezeAtDropSpot()
   return hrp
 end
 
--- light maintenance between drops: ALWAYS re-assert the hold (whole rig
--- anchor + PlatformStand + kill fall velocity). drifted or fell off the
--- spot: glide back (throttled) instead of CFrame-snapping, then re-anchor.
--- never throws.
+-- light maintenance between drops, anchor-only: re-assert the whole-rig
+-- hold (anchor + PlatformStand + kill fall velocity) when the spot was
+-- actually reached. never travels: if the server rejected the spot, the rig
+-- stays where the server keeps it instead of fighting it. never throws.
 holdDropSpot = function()
   pcall(function()
+    if not Flags.DropSpotHeld then return end
     local hrp = chestHRP()
     if not hrp then return end
     setDropPlatform(true)
@@ -2175,32 +2156,13 @@ holdDropSpot = function()
       if v ~= nil and v.Y ~= nil then vy = v.Y end
     end)
     if vy < -5 then zeroMotion(hrp) end
-    local drifted = true
-    local fell = false
-    pcall(function()
-      if hrp.Position ~= nil then
-        local dx = hrp.Position.X - DropSpotX
-        local dy = hrp.Position.Y - DropSpotY
-        local dz = hrp.Position.Z - DropSpotZ
-        drifted = math.sqrt(dx * dx + dy * dy + dz * dz) > 2.5
-        fell = (DropSpotY - hrp.Position.Y) > 4
-      end
-    end)
-    if fell or drifted then
-      local now = tick()
-      if fell or (now - lastPinTime > 1.5) then
-        lastPinTime = now
-        glideToDropSpot()
-        zeroMotion(hrp)
-        if fell then say("Drop hold: glided back after fall") end
-      end
-    end
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
   end)
 end
 
 local function unfreezeNow()
+  Flags.DropSpotHeld = false
   pcall(function()
     local hrp = chestHRP()
     if hrp then hrp.Anchored = false end
