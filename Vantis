@@ -2140,15 +2140,17 @@ local function glideToDropSpot()
     if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
   end)
   task.wait(0.05)
-  -- v3.9 anchored ride: the old path rode UNANCHORED, so any tween stall
-  -- or reject left you mid-air with no support = off the map. anchored
-  -- parts still tween fine, so there is no fall window at all now.
+  -- v3.10 ride UNANCHORED: joints only carry the body with the HRP while
+  -- the rig is free. v3.9 rode anchored and tore the character apart - the
+  -- HRP flew, the anchored limbs stayed, the camera followed the HRP
+  -- while the body stayed behind ("camera goes, body stays"). the freeze
+  -- still lands the SAME beat as the move, so there is no fall window.
   local startCf = nil
   pcall(function() startCf = hrp.CFrame end)
   setNoclip(true)
   setDropPlatform(true)
-  pcall(function() hrp.Anchored = true end)
-  anchorChar(true)
+  pcall(function() hrp.Anchored = false end)
+  anchorChar(false)
   zeroMotion(hrp)
   -- look-down destination: face the copied yaw, tilted down by the copied
   -- amount. built with lookAt, NOT Euler Angles: with yaw near 180 the
@@ -2185,31 +2187,54 @@ local function glideToDropSpot()
     say("Drop spot too far - dropping where you stand")
     return false
   end
-  local tweened = false
-  pcall(function()
-    if TweenService ~= nil and TweenService.Create ~= nil then
-      local t = math.max(dist / 150, 0.1)
-      activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = dest})
-      activeTween:Play()
-      task.wait(t + 0.1)
-      activeTween = nil
-      tweened = true
-    end
-  end)
-  if not tweened then
-    pcall(function() hrp.CFrame = dest end)
+  -- shared verify reader: re-reads after a full second so a server
+  -- pull-back fails the check instead of freezing on a lie.
+  local function measure()
+    local dd = nil
+    pcall(function()
+      if hrp.Position ~= nil then
+        local dx = hrp.Position.X - DropSpotX
+        local dy = hrp.Position.Y - DropSpotY
+        local dz = hrp.Position.Z - DropSpotZ
+        dd = math.sqrt(dx * dx + dy * dy + dz * dz)
+      end
+    end)
+    return dd
   end
+  -- snap first (atomic, one beat): the free rig follows the HRP through
+  -- its joints, so camera + body arrive together. freeze IMMEDIATELY
+  -- (same beat) so the verify wait happens anchored mid-air, immune
+  -- to falls.
+  pcall(function() hrp.CFrame = dest end)
+  pcall(function() hrp.Anchored = true end)
+  anchorChar(true)
   task.wait(1.0)
-  local d = nil
-  pcall(function()
-    if hrp.Position ~= nil then
-      local dx = hrp.Position.X - DropSpotX
-      local dy = hrp.Position.Y - DropSpotY
-      local dz = hrp.Position.Z - DropSpotZ
-      d = math.sqrt(dx * dx + dy * dy + dz * dz)
-    end
-  end)
+  local d = measure()
   local arrived = d ~= nil and d <= 8
+  if not arrived then
+    -- snap rejected: one continuous-tween fallback (some servers only
+    -- accept gradual movement), frozen the same instant it lands.
+    say("Snap rejected - trying glide...")
+    pcall(function() hrp.Anchored = false end)
+    anchorChar(false)
+    zeroMotion(hrp)
+    pcall(function()
+      if TweenService ~= nil and TweenService.Create ~= nil then
+        local t = math.max(dist / 150, 0.1)
+        activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = dest})
+        activeTween:Play()
+        task.wait(t + 0.1)
+        activeTween = nil
+      else
+        hrp.CFrame = dest
+      end
+    end)
+    pcall(function() hrp.Anchored = true end)
+    anchorChar(true)
+    task.wait(1.0)
+    d = measure()
+    arrived = d ~= nil and d <= 8
+  end
   if arrived then
     -- freeze on the perch: the spot is a mid-air hover pose, so standing
     -- physics can't hold it (that's the fall). anchored rigs are immune
@@ -2243,9 +2268,12 @@ local function glideToDropSpot()
     Flags.DropSpotHeld = true
     say("Frozen at drop spot - Release to move")
   else
-    -- v3.9: ride back to where you started BEFORE handing physics back.
-    -- the old code restored standing wherever the failed ride stranded
-    -- you (mid-air, no ground) = straight off the map.
+    -- ride back to where you started BEFORE handing physics back (the
+    -- stranded mid-air restore = straight off the map). unanchor FIRST
+    -- so the body follows the HRP home - snapping home anchored would
+    -- strand the limbs again, same tear in reverse.
+    pcall(function() hrp.Anchored = false end)
+    anchorChar(false)
     pcall(function()
       if startCf ~= nil then hrp.CFrame = startCf end
     end)
@@ -2342,7 +2370,9 @@ holdDropSpot = function()
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
     -- v3.9: small server drag gets snapped back directly; only big
-    -- slips (>15) pay for a full re-glide in the pass guard.
+    -- slips (>15) pay for a full re-glide in the pass guard. v3.10: the
+    -- snap runs unanchored (one beat, no waits) so the body follows the
+    -- HRP - snapping anchored tears camera from body.
     pcall(function()
       if hrp.Position ~= nil then
         local dx = hrp.Position.X - DropSpotX
@@ -2356,8 +2386,12 @@ holdDropSpot = function()
           if slope ~= slope then slope = 0.75 end
           local here = Vector3.new(DropSpotX, DropSpotY, DropSpotZ)
           local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
+          pcall(function() hrp.Anchored = false end)
+          anchorChar(false)
           hrp.CFrame = CFrame.lookAt(here, there)
           zeroMotion(hrp)
+          pcall(function() hrp.Anchored = true end)
+          anchorChar(true)
         end
       end
     end)
@@ -3870,7 +3904,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.9", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.10", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
