@@ -2079,13 +2079,43 @@ end
 -- (setBagOpen verifies each state and falls back to a real VIM click when
 -- silent signal clicks don't move it). just flipping Visible does not run
 -- the game's logic - the bag looks open but the counts stay frozen on
--- ghosts. never throws. returns true when the bag ends open.
-local function refreshInventory()
+-- ghosts. then PROVES the rebuild with a list fingerprint when a change is
+-- expected (drops just landed): unchanged = the game ignored us, say so
+-- loudly instead of condemning real items as ghosts later. expectChange =
+-- true only from the post-drop path; empty-checks pass false so a truly
+-- empty bag doesn't nag. never throws. returns true when the bag ends open.
+local function refreshInventory(expectChange)
+  local before = nil
+  pcall(function() before = DropDiag.bagKey() end)
   setBagOpen(false)
   holdDropSpot()
   local ok = setBagOpen(true)
   holdDropSpot()
-  return ok
+  if not ok then
+    -- the reopen didn't take: force a button rescan and try once more
+    -- (a renamed button otherwise sticks a miss-TTL and every later
+    -- rebuild silently Visible-flips).
+    invToggleCacheAt = 0
+    invFrameCache = nil
+    ok = setBagOpen(true)
+    holdDropSpot()
+  end
+  if not ok then
+    local now = tick()
+    if Flags.lastBagNag == nil or now - Flags.lastBagNag > 15 then
+      Flags.lastBagNag = now
+      say("Bag won't reopen - tap the bag button once, drops continue when it's open")
+    end
+    return false
+  end
+  if expectChange then
+    local after = nil
+    pcall(function() after = DropDiag.bagKey() end)
+    if before ~= nil and after ~= nil and before == after then
+      say("Bag list unchanged after rebuild (" .. after .. ") - counts may be frozen, tap the bag once if drops stall")
+    end
+  end
+  return true
 end
 
 -- Drop travel: TWEEN the rig to the pitched spot (~150 studs/s, same ride
@@ -2201,10 +2231,23 @@ local function glideToDropSpot()
     end)
     return dd
   end
-  -- snap first (atomic, one beat): the free rig follows the HRP through
-  -- its joints, so camera + body arrive together. freeze IMMEDIATELY
-  -- (same beat) so the verify wait happens anchored mid-air, immune
-  -- to falls.
+  -- snap first (atomic, one beat): the WHOLE rig translates by the same
+  -- delta, so camera + body arrive together no matter what holds the
+  -- limbs (joints, movers, stray anchors from an older version). then
+  -- freeze IMMEDIATELY (same beat) so the verify wait happens anchored
+  -- mid-air, immune to falls.
+  pcall(function()
+    if hrp.Position ~= nil and dest.Position ~= nil then
+      local hp, dp = hrp.Position, dest.Position
+      local delta = Vector3.new(dp.X - hp.X, dp.Y - hp.Y, dp.Z - hp.Z)
+      local char = hrp.Parent
+      if char ~= nil then
+        for _, d in ipairs(char:GetDescendants()) do
+          pcall(function() d.CFrame = d.CFrame + delta end)
+        end
+      end
+    end
+  end)
   pcall(function() hrp.CFrame = dest end)
   pcall(function() hrp.Anchored = true end)
   anchorChar(true)
@@ -2270,12 +2313,24 @@ local function glideToDropSpot()
   else
     -- ride back to where you started BEFORE handing physics back (the
     -- stranded mid-air restore = straight off the map). unanchor FIRST
-    -- so the body follows the HRP home - snapping home anchored would
-    -- strand the limbs again, same tear in reverse.
+    -- and translate the WHOLE rig home - snapping only the HRP strands
+    -- the limbs, same tear in reverse.
     pcall(function() hrp.Anchored = false end)
     anchorChar(false)
     pcall(function()
-      if startCf ~= nil then hrp.CFrame = startCf end
+      if startCf ~= nil and hrp.Position ~= nil and startCf.Position ~= nil then
+        local hp, sp = hrp.Position, startCf.Position
+        local delta = Vector3.new(sp.X - hp.X, sp.Y - hp.Y, sp.Z - hp.Z)
+        local char = hrp.Parent
+        if char ~= nil then
+          for _, d in ipairs(char:GetDescendants()) do
+            pcall(function() d.CFrame = d.CFrame + delta end)
+          end
+        end
+        hrp.CFrame = startCf
+      elseif startCf ~= nil then
+        hrp.CFrame = startCf
+      end
     end)
     pcall(function()
       if Flags.DropPerch ~= nil then
@@ -2285,7 +2340,8 @@ local function glideToDropSpot()
     end)
     Flags.DropSpotHeld = false
     restoreStand()
-    say("Spot ride rejected - back where you started")
+    local offMsg = d ~= nil and math.floor(d) or -1
+    say("Spot ride rejected (" .. offMsg .. " studs off) - back where you started")
   end
   return arrived
 end
@@ -2304,23 +2360,16 @@ end
 
 -- anchor the whole rig, not just the root: one unanchored limb in a
 -- physics step can drag the assembly down even with an anchored HRP.
+-- v3.11: direct property set, no IsA/ClassName gate. the gate silently
+-- skipped part types in some executors, leaving stray anchored limbs
+-- behind (= torn rig). other descendants just fail the inner pcall.
 anchorChar = function(on)
   pcall(function()
     local char = nil
     if LP then char = LP.Character end
     if char == nil then return end
     for _, d in ipairs(char:GetDescendants()) do
-      local ok = false
-      pcall(function()
-        if d.IsA then ok = d:IsA("BasePart") end
-      end)
-      if not ok then
-        pcall(function()
-          local cn = d.ClassName
-          ok = cn == "Part" or cn == "MeshPart"
-        end)
-      end
-      if ok then pcall(function() d.Anchored = on end) end
+      pcall(function() d.Anchored = on end)
     end
   end)
 end
@@ -2371,8 +2420,9 @@ holdDropSpot = function()
     anchorChar(true)
     -- v3.9: small server drag gets snapped back directly; only big
     -- slips (>15) pay for a full re-glide in the pass guard. v3.10: the
-    -- snap runs unanchored (one beat, no waits) so the body follows the
-    -- HRP - snapping anchored tears camera from body.
+    -- snap runs unanchored so the body follows the HRP. v3.11: the whole
+    -- rig translates by the same delta first, so nothing can be stranded
+    -- no matter what pins a limb (one beat, no waits).
     pcall(function()
       if hrp.Position ~= nil then
         local dx = hrp.Position.X - DropSpotX
@@ -2386,9 +2436,22 @@ holdDropSpot = function()
           if slope ~= slope then slope = 0.75 end
           local here = Vector3.new(DropSpotX, DropSpotY, DropSpotZ)
           local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
+          local want = CFrame.lookAt(here, there)
           pcall(function() hrp.Anchored = false end)
           anchorChar(false)
-          hrp.CFrame = CFrame.lookAt(here, there)
+          pcall(function()
+            if want.Position ~= nil then
+              local hp, wp = hrp.Position, want.Position
+              local delta = Vector3.new(wp.X - hp.X, wp.Y - hp.Y, wp.Z - hp.Z)
+              local char = hrp.Parent
+              if char ~= nil then
+                for _, dd in ipairs(char:GetDescendants()) do
+                  pcall(function() dd.CFrame = dd.CFrame + delta end)
+                end
+              end
+            end
+          end)
+          hrp.CFrame = want
           zeroMotion(hrp)
           pcall(function() hrp.Anchored = true end)
           anchorChar(true)
@@ -2884,6 +2947,28 @@ end
 -- chunk is near Lua's 200-local cap, so no extra locals are declared here.
 -- never throws.
 local DropDiag = {}
+
+-- fingerprint of the visible list ("LegendaryArrowx3/StandArrowx0/..."):
+-- lets rebuilds PROVE the game's list actually changed instead of assuming
+-- it (a rebuild that changes nothing while drops just landed = the game
+-- ignored us = frozen counts = false ghosts). attached to DropDiag: no new
+-- main-chunk locals (200-local cap). never throws.
+function DropDiag.bagKey()
+  local parts = {}
+  pcall(function()
+    local frame, snap = snapshotFrame()
+    if frame == nil then parts[#parts + 1] = "noframe" return end
+    pcall(function()
+      if not isGuiOpen(frame) then parts[#parts + 1] = "shut" end
+    end)
+    for _, itemName in ipairs(DropOrder) do
+      local s, c = findItemSlotIn(frame, itemName, snap)
+      if s then parts[#parts + 1] = itemName .. "x" .. (c or 1)
+      else parts[#parts + 1] = itemName .. "x0" end
+    end
+  end)
+  return table.concat(parts, "/")
+end
 function DropDiag.instPath(inst)
   local parts = {}
   pcall(function()
@@ -3904,7 +3989,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.10", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.12", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -3945,8 +4030,24 @@ local function dDropOne(itemName, myToken)
     frame = getInvFrame()
   end
   if frame == nil then
-    say("Drop: no inventory frame for " .. itemName)
-    return "stuck"
+    say("Drop: no inventory frame for " .. itemName .. " - bag shut?")
+    return "bagshut"
+  end
+  -- the bag must be visibly open or presses land nowhere: reopen once,
+  -- and report "bagshut" (never a condemnable miss) when it won't open.
+  pcall(function()
+    if not isGuiOpen(frame) then
+      setBagOpen(true)
+      task.wait(0.5)
+      invFrameCache = nil
+      frame = getInvFrame()
+    end
+  end)
+  local open = false
+  pcall(function() open = frame ~= nil and isGuiOpen(frame) end)
+  if not open then
+    say("Drop: bag is shut for " .. itemName .. " - reopen it once")
+    return "bagshut"
   end
   local snap = nil
   pcall(function() snap = frame:GetDescendants() end)
@@ -3983,11 +4084,26 @@ local function dDropOne(itemName, myToken)
   holdDropSpot() -- don't fall mid-unit while the popup works
   -- re-resolve the frame after the slot press: the game may rebuild the
   -- list on select, so the pre-press frame handle can already be stale.
+  -- then POLL for the Drop button: it lags behind selection on busy
+  -- servers, and one instant lookup reads a false "no Drop button" that
+  -- condemns real items as ghosts after 3 strikes.
   invFrameCache = nil
   frame = getInvFrame()
-  local dropBtn = nil
-  pcall(function() if frame then dropBtn = findDropButtonIn(frame) end end)
+  local dropBtn = waitDropButtonForSlot(slot, 2)
   if dropBtn == nil then
+    pcall(function()
+      local f2 = getInvFrame()
+      if f2 then dropBtn = findDropButtonIn(f2) end
+    end)
+  end
+  if dropBtn == nil then
+    -- shut bag, not a bad item: reopen path, never a miss.
+    local stillOpen = false
+    pcall(function()
+      local f = getInvFrame()
+      stillOpen = f ~= nil and isGuiOpen(f)
+    end)
+    if not stillOpen then return "bagshut" end
     say("Drop: no Drop button for " .. itemName)
     return "stuck"
   end
@@ -4104,14 +4220,15 @@ local function dDropPass(myToken)
       end
     end
     if #present == 0 then
+      say("Bag reads empty - rebuilding to confirm...")
       invFrameCache = nil
-      refreshInventory()
+      refreshInventory(false)
       if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
       invFrameCache = nil
       if not dDropWork() then
         -- second fresh rebuild before calling it empty: one rebuild can
         -- still show ghosts on a laggy server.
-        refreshInventory()
+        refreshInventory(false)
         if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
         invFrameCache = nil
         if not dDropWork() then
@@ -4137,7 +4254,7 @@ local function dDropPass(myToken)
         invFrameCache = nil
         if units % 3 == 0 then
           say("Drop: refreshing bag (" .. units .. " dropped)...")
-          refreshInventory()
+          refreshInventory(true)
           if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
           invFrameCache = nil
         end
@@ -4153,6 +4270,18 @@ local function dDropPass(myToken)
           dropDead[itemName] = tick()
           say("Skipping " .. itemName .. " - no Drop after 3 tries (ghost, you hold none)")
         end
+      elseif res == "bagshut" then
+        -- the game shut the bag itself (teleport/death/button): reopen and
+        -- retry WITHOUT a miss - a shut bag condemns nothing.
+        holdDropSpot()
+        local now = tick()
+        if Flags.lastBagNag == nil or now - Flags.lastBagNag > 10 then
+          Flags.lastBagNag = now
+          say("Bag shut itself - reopening, nothing condemned...")
+        end
+        setBagOpen(true)
+        invFrameCache = nil
+        task.wait(2)
       else
         invFrameCache = nil
       end
@@ -4261,11 +4390,22 @@ UI.dropToggle = DropsTab:AddToggle({
         say("Auto Drop on - slow verified passes")
         openInventory()
         while Flags.Drop and not cancelledDrop(myToken) do
-          if dDropWork() then
-            dDropPass(myToken)
-          else
-            holdDropSpot()
-            setStatus("Status: drop idle - nothing to drop")
+          -- the loop must never die silently: one erroring scan used to
+          -- kill the whole toggle with the switch still ON ("stops after
+          -- some time" with no message). hiccups log and continue.
+          local ok = pcall(function()
+            if dDropWork() then
+              dDropPass(myToken)
+            else
+              holdDropSpot()
+              local key = ""
+              pcall(function() key = DropDiag.bagKey() end)
+              setStatus("Status: drop idle - nothing to drop (" .. key .. ")")
+            end
+          end)
+          if not ok then
+            say("Auto loop hiccup - continuing...")
+            task.wait(1)
           end
           if Flags.Drop and not cancelledDrop(myToken) then holdDropSpot() task.wait(2) end
         end
