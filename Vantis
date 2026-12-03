@@ -80,7 +80,7 @@ local floatPos = "Above" -- "Above" | "Behind" | "Below"
 local SKILL_LIST = {"M1", "M2", "E", "R", "G", "C", "X", "V"}
 
 local Flags = { Drop = false, NpcFarm = false, Combo = false, NoV = false,
-  MultiDrop = false, DropSpotHeld = false, HideLogs = false,
+  MultiDrop = false, DropSpotHeld = false, HideLogs = false, DropPerch = nil,
   DropsLoaded = false, NpcHeight = 5, FarmMethod = "Instant",
   Skills = { M1 = true, M2 = true, E = true, R = true,
     G = true, C = true, X = true, V = true } }
@@ -2127,16 +2127,28 @@ local function glideToDropSpot()
     anchorChar(false)
     setDropPlatform(false)
     setNoclip(false)
+    -- v3.9: a rejected ride leaves a stale client-only perch behind.
+    pcall(function()
+      if Flags.DropPerch ~= nil then
+        pcall(function() Flags.DropPerch:Destroy() end)
+        Flags.DropPerch = nil
+      end
+    end)
   end
   pcall(function()
     local hum = getHumanoid()
     if hum ~= nil and hum.SeatPart ~= nil then hum.Sit = false end
   end)
   task.wait(0.05)
+  -- v3.9 anchored ride: the old path rode UNANCHORED, so any tween stall
+  -- or reject left you mid-air with no support = off the map. anchored
+  -- parts still tween fine, so there is no fall window at all now.
+  local startCf = nil
+  pcall(function() startCf = hrp.CFrame end)
   setNoclip(true)
   setDropPlatform(true)
-  pcall(function() hrp.Anchored = false end)
-  anchorChar(false)
+  pcall(function() hrp.Anchored = true end)
+  anchorChar(true)
   zeroMotion(hrp)
   -- look-down destination: face the copied yaw, tilted down by the copied
   -- amount. built with lookAt, NOT Euler Angles: with yaw near 180 the
@@ -2204,12 +2216,48 @@ local function glideToDropSpot()
     -- to falls and clip-deaths, even inside geometry.
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
+    -- v3.9: collisions back ON + a client-only perch platform 4 studs
+    -- below. if the server strips the anchor mid-pass you land on the
+    -- perch instead of falling through the world (noclip stays off).
+    setNoclip(false)
+    pcall(function()
+      local perch = Flags.DropPerch
+      local alive = false
+      if perch ~= nil then pcall(function() alive = perch.Parent ~= nil end) end
+      if not alive then
+        local part = Instance.new("Part")
+        part.Name = "SerenePerch"
+        pcall(function() part.Size = Vector3.new(24, 1, 24) end)
+        pcall(function() part.Transparency = 1 end)
+        pcall(function() part.CanCollide = true end)
+        pcall(function() part.Anchored = true end)
+        pcall(function()
+          part.CFrame = CFrame.new(DropSpotX, DropSpotY - 4, DropSpotZ)
+        end)
+        pcall(function() part.Parent = workspace end)
+        Flags.DropPerch = part
+      else
+        pcall(function() perch.Anchored = true end)
+      end
+    end)
     Flags.DropSpotHeld = true
     say("Frozen at drop spot - Release to move")
   else
+    -- v3.9: ride back to where you started BEFORE handing physics back.
+    -- the old code restored standing wherever the failed ride stranded
+    -- you (mid-air, no ground) = straight off the map.
+    pcall(function()
+      if startCf ~= nil then hrp.CFrame = startCf end
+    end)
+    pcall(function()
+      if Flags.DropPerch ~= nil then
+        pcall(function() Flags.DropPerch:Destroy() end)
+        Flags.DropPerch = nil
+      end
+    end)
     Flags.DropSpotHeld = false
     restoreStand()
-    say("Spot ride rejected - dropping where you stand")
+    say("Spot ride rejected - back where you started")
   end
   return arrived
 end
@@ -2270,7 +2318,7 @@ local function freezeAtDropSpot()
     return hrp
   end
   Flags.DropSpotHeld = false
-  say("Spot ride rejected - dropping where you stand")
+  say("Spot ride rejected - back where you started")
   return hrp
 end
 
@@ -2284,16 +2332,35 @@ holdDropSpot = function()
     local hrp = chestHRP()
     if not hrp then return end
     setDropPlatform(true)
-    -- kill any fall speed first: an anchored part with leftover velocity
-    -- can still be flung on the next physics step.
-    local vy = 0
+    -- v3.9: always kill motion (cheap) + keep the client-only perch
+    -- alive: if the server strips the anchor you land on it instead of
+    -- falling through (collisions were restored on arrival).
+    zeroMotion(hrp)
     pcall(function()
-      local v = hrp.AssemblyLinearVelocity or hrp.Velocity
-      if v ~= nil and v.Y ~= nil then vy = v.Y end
+      if Flags.DropPerch ~= nil then Flags.DropPerch.Anchored = true end
     end)
-    if vy < -5 then zeroMotion(hrp) end
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
+    -- v3.9: small server drag gets snapped back directly; only big
+    -- slips (>15) pay for a full re-glide in the pass guard.
+    pcall(function()
+      if hrp.Position ~= nil then
+        local dx = hrp.Position.X - DropSpotX
+        local dy = hrp.Position.Y - DropSpotY
+        local dz = hrp.Position.Z - DropSpotZ
+        local off = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if off > 2 and off <= 15 then
+          local yawRad = math.rad(DropSpotAng[2])
+          local f = CFrame.Angles(0, yawRad, 0).LookVector
+          local slope = math.tan(math.rad(math.abs(DropSpotAng[1])))
+          if slope ~= slope then slope = 0.75 end
+          local here = Vector3.new(DropSpotX, DropSpotY, DropSpotZ)
+          local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
+          hrp.CFrame = CFrame.lookAt(here, there)
+          zeroMotion(hrp)
+        end
+      end
+    end)
   end)
 end
 
@@ -2304,6 +2371,13 @@ local function unfreezeNow()
     if hrp then hrp.Anchored = false end
   end)
   anchorChar(false)
+  -- v3.9: remove the client-only perch so it never piles up.
+  pcall(function()
+    if Flags.DropPerch ~= nil then
+      pcall(function() Flags.DropPerch:Destroy() end)
+      Flags.DropPerch = nil
+    end
+  end)
   setDropPlatform(false)
   -- don't fight the farm's noclip: only restore collisions when the farm
   -- itself is off.
@@ -3796,7 +3870,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.8", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.9", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
