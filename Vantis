@@ -2118,11 +2118,11 @@ local function refreshInventory(expectChange)
   return true
 end
 
--- Drop travel: TWEEN the rig to the pitched spot (~150 studs/s, same ride
--- the farm uses), then the caller freezes it there. servers that reject one
--- big teleport set accept the continuous tween; if the ride itself is
--- rejected, arrival fails and drops run wherever the server keeps the rig.
--- never throws.
+-- Drop travel: IY-;fly ride to the pitched spot (BodyGyro + BodyVelocity
+-- steered at it, ~75 studs/s), then the caller freezes it there. real
+-- velocity flight, not a teleport: servers that rubber-band CFrame sets
+-- still accept movement. if the flight itself is rejected, arrival fails
+-- and drops run wherever the server keeps the rig. never throws.
 local DropSpotX, DropSpotY, DropSpotZ = 285.638, 21.081, 194.147
 local DropSpotAng = {-37.16, -174.97} -- pitch, yaw deg (copy-spot 2026-11-30)
 -- Cairo teleporter spot (copy-spot 2026-11-30, yaw 171.09, level).
@@ -2231,47 +2231,115 @@ local function glideToDropSpot()
     end)
     return dd
   end
-  -- snap first (atomic, one beat): the WHOLE rig translates by the same
-  -- delta, so camera + body arrive together no matter what holds the
-  -- limbs (joints, movers, stray anchors from an older version). then
-  -- freeze IMMEDIATELY (same beat) so the verify wait happens anchored
-  -- mid-air, immune to falls.
-  pcall(function()
-    if hrp.Position ~= nil and dest.Position ~= nil then
-      local hp, dp = hrp.Position, dest.Position
-      local delta = Vector3.new(dp.X - hp.X, dp.Y - hp.Y, dp.Z - hp.Z)
+  -- v3.13 IY-;fly ride FIRST: Infinite Yield's ;fly movers (BodyGyro +
+  -- BodyVelocity, DarkNetworks 5.9.3 sFLY: BG P 9e4 / 9e9 torque, BV 9e9
+  -- force, PlatformStand forced in-loop), steered at the spot every beat
+  -- at ~75 studs/s and easing inside 30. real velocity flight, not a
+  -- teleport: servers that rubber-band CFrame sets still accept movement.
+  -- iteration-capped (100 beats, 12s budget): where there is no physics
+  -- to fly with, it simply never lands and the snap fallback below takes
+  -- over.
+  local function iyFlyRide(target, budget)
+    local landed = false
+    pcall(function()
       local char = hrp.Parent
-      if char ~= nil then
-        for _, d in ipairs(char:GetDescendants()) do
-          pcall(function() d.CFrame = d.CFrame + delta end)
+      if char == nil then return end
+      local hum = getHumanoid()
+      setNoclip(true)
+      pcall(function() if hum ~= nil then hum.PlatformStand = true end end)
+      pcall(function() hrp.Anchored = false end)
+      anchorChar(false)
+      zeroMotion(hrp)
+      local bg = nil
+      local bv = nil
+      pcall(function()
+        bg = Instance.new("BodyGyro")
+        bv = Instance.new("BodyVelocity")
+        bg.P = 9e4
+        bg.maxTorque = Vector3.new(9e9, 9e9, 9e9)
+        bg.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+        bg.cframe = hrp.CFrame
+        bg.CFrame = hrp.CFrame
+        bg.Parent = hrp
+        bv.velocity = Vector3.new(0, 0, 0)
+        bv.Velocity = Vector3.new(0, 0, 0)
+        bv.maxForce = Vector3.new(9e9, 9e9, 9e9)
+        bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+        bv.Parent = hrp
+      end)
+      local t0 = tick()
+      local lastMsg = 0
+      for _ = 1, 100 do
+        if tick() - t0 > (budget or 12) then break end
+        if hrp.Parent == nil then break end
+        local hp, tp = nil, nil
+        pcall(function()
+          if hrp.Position ~= nil and target.Position ~= nil then
+            hp = hrp.Position tp = target.Position
+          end
+        end)
+        if hp == nil then break end
+        local dx, dy, dz = tp.X - hp.X, tp.Y - hp.Y, tp.Z - hp.Z
+        local gap = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if gap <= 8 then landed = true break end
+        -- ease off inside 30 studs so it settles onto the perch instead
+        -- of orbiting it.
+        local spd = 75
+        if gap < 30 then spd = math.max(12, gap * 1.5) end
+        pcall(function()
+          local inv = 1 / gap
+          local v = Vector3.new(dx * inv * spd, dy * inv * spd, dz * inv * spd)
+          bv.velocity = v
+          bv.Velocity = v
+        end)
+        pcall(function()
+          if hum ~= nil then hum.PlatformStand = true end
+          bg.cframe = target
+          bg.CFrame = target
+        end)
+        if tick() - lastMsg > 2 then
+          lastMsg = tick()
+          say("Flying to drop spot (" .. math.floor(gap) .. " studs)...")
         end
+        task.wait(0.1)
       end
-    end
-  end)
-  pcall(function() hrp.CFrame = dest end)
-  pcall(function() hrp.Anchored = true end)
-  anchorChar(true)
+      pcall(function() if bg ~= nil then bg:Destroy() end end)
+      pcall(function() if bv ~= nil then bv:Destroy() end end)
+      pcall(function()
+        local hum2 = getHumanoid()
+        if hum2 ~= nil then hum2.PlatformStand = true end
+      end)
+      zeroMotion(hrp)
+      pcall(function() hrp.Anchored = true end)
+      anchorChar(true)
+    end)
+    return landed
+  end
+  say("Flying to drop spot (" .. math.floor(dist) .. " studs)...")
+  iyFlyRide(dest, 12)
   task.wait(1.0)
   local d = measure()
   local arrived = d ~= nil and d <= 8
   if not arrived then
-    -- snap rejected: one continuous-tween fallback (some servers only
-    -- accept gradual movement), frozen the same instant it lands.
-    say("Snap rejected - trying glide...")
+    -- fly didn't stick (or no physics here): one atomic whole-rig snap
+    -- as last resort, frozen the same beat it lands.
+    say("Fly didn't land - snapping...")
     pcall(function() hrp.Anchored = false end)
     anchorChar(false)
     zeroMotion(hrp)
     pcall(function()
-      if TweenService ~= nil and TweenService.Create ~= nil then
-        local t = math.max(dist / 150, 0.1)
-        activeTween = TweenService:Create(hrp, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = dest})
-        activeTween:Play()
-        task.wait(t + 0.1)
-        activeTween = nil
-      else
-        hrp.CFrame = dest
+      if hrp.Position ~= nil and dest.Position ~= nil then
+        local hp, dp = hrp.Position, dest.Position
+        local delta = Vector3.new(dp.X - hp.X, dp.Y - hp.Y, dp.Z - hp.Z)
+        local char = hrp.Parent
+        if char ~= nil then
+          for _, dd in ipairs(char:GetDescendants()) do
+            pcall(function() dd.CFrame = dd.CFrame + delta end)
+          end
+        end
       end
     end)
+    pcall(function() hrp.CFrame = dest end)
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
     task.wait(1.0)
@@ -3989,7 +4057,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.12", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.13", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
