@@ -1473,7 +1473,7 @@ end
 -- instant CFrame teleports (so proximity checks pass), with a small 0.15s
 -- beat per chest so it reads as fast movement rather than a same-frame
 -- vacuum (which is what anti-cheat flags). ~10s for all 54.
-local function collectInstant(myToken)
+local function collectInstantInner(myToken)
   if cancelled(myToken) then setStatus("Status: stopped") return 0 end
   ensureCache()
   local targets = {}
@@ -1561,6 +1561,14 @@ local function collectInstant(myToken)
   end
   say("Instant burst: " .. opened .. "/" .. #targets .. " opened")
   return opened
+end
+
+-- wrapper: the burst rides with noclip on; always restore it after, even
+-- when Stop cancels mid-burst (leaked noclip = falling through floors).
+local function collectInstant(myToken)
+  local n = collectInstantInner(myToken)
+  setNoclip(false)
+  return n
 end
 
 -- legacy nearest-first single pass (kept for the old button).
@@ -2130,11 +2138,18 @@ local function glideToDropSpot()
   pcall(function() hrp.Anchored = false end)
   anchorChar(false)
   zeroMotion(hrp)
-  -- pitched destination (50deg tilt, same as before).
+  -- look-down destination: face the copied yaw, tilted down by the copied
+  -- amount. built with lookAt, NOT Euler Angles: with yaw near 180 the
+  -- Euler round-trip rebuilds pitch-up instead of pitch-down.
   local dest = nil
   pcall(function()
-    dest = CFrame.new(DropSpotX, DropSpotY, DropSpotZ)
-      * CFrame.Angles(math.rad(DropSpotAng[1]), math.rad(DropSpotAng[2]), 0)
+    local yawRad = math.rad(DropSpotAng[2])
+    local f = CFrame.Angles(0, yawRad, 0).LookVector
+    local slope = math.tan(math.rad(math.abs(DropSpotAng[1])))
+    if slope ~= slope then slope = 0.75 end
+    local here = Vector3.new(DropSpotX, DropSpotY, DropSpotZ)
+    local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
+    dest = CFrame.lookAt(here, there)
   end)
   if dest == nil then
     Flags.DropSpotHeld = false
@@ -2152,7 +2167,7 @@ local function glideToDropSpot()
     dist = math.sqrt(dx * dx + dy * dy + dz * dz)
   end)
   say("Riding to drop spot (" .. math.floor(dist) .. " studs)...")
-  if dist > 900 then
+  if dist > 2000 then
     Flags.DropSpotHeld = false
     restoreStand()
     say("Drop spot too far - dropping where you stand")
@@ -2183,10 +2198,19 @@ local function glideToDropSpot()
     end
   end)
   local arrived = d ~= nil and d <= 8
-  Flags.DropSpotHeld = false
-  restoreStand()
-  if arrived then say("At drop spot - standing")
-  else say("Spot ride rejected - dropping where you stand") end
+  if arrived then
+    -- freeze on the perch: the spot is a mid-air hover pose, so standing
+    -- physics can't hold it (that's the fall). anchored rigs are immune
+    -- to falls and clip-deaths, even inside geometry.
+    pcall(function() hrp.Anchored = true end)
+    anchorChar(true)
+    Flags.DropSpotHeld = true
+    say("Frozen at drop spot - Release to move")
+  else
+    Flags.DropSpotHeld = false
+    restoreStand()
+    say("Spot ride rejected - dropping where you stand")
+  end
   return arrived
 end
 
@@ -3772,7 +3796,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.5", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.8", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -3848,6 +3872,7 @@ local function dDropOne(itemName, myToken)
     task.wait(0.5)
   end
   if cancelledDrop(myToken) then return "stopped" end
+  holdDropSpot() -- don't fall mid-unit while the popup works
   -- re-resolve the frame after the slot press: the game may rebuild the
   -- list on select, so the pre-press frame handle can already be stale.
   invFrameCache = nil
@@ -3861,6 +3886,7 @@ local function dDropOne(itemName, myToken)
   say("Drop: pressing Drop for " .. itemName)
   clickGui(dropBtn)
   task.wait(0.5)
+  holdDropSpot()
   -- one popup check across every known shape, then verify the count moved.
   -- clear the frame cache first: counts live in a rebuilt list in-game, so
   -- verifying against the pre-press snapshot reads the frozen old number.
@@ -3873,6 +3899,7 @@ local function dDropOne(itemName, myToken)
     say("Drop: pressing Confirm for " .. itemName)
     clickGui(confirmBtn)
     task.wait(0.5)
+    holdDropSpot()
   end
   invFrameCache = nil
   if dDropCount(itemName) < before then
@@ -3893,6 +3920,7 @@ local function dDropOne(itemName, myToken)
     clickGui(dropBtn)
   end
   task.wait(0.5)
+  holdDropSpot()
   invFrameCache = nil
   local frameR = getInvFrame()
   local confirm2 = DropDiag.popupConfirm()
@@ -3901,6 +3929,7 @@ local function dDropOne(itemName, myToken)
   if confirm2 then
     clickGui(confirm2)
     task.wait(0.5)
+    holdDropSpot()
   end
   invFrameCache = nil
   if dDropCount(itemName) < before then
@@ -3913,9 +3942,10 @@ local function dDropOne(itemName, myToken)
 end
 
 local function dDropPass(myToken)
-  -- one full pass: ride to your spot, then random verified units until a
-  -- fresh list reads empty. teleport only, no freeze: drops keep working
-  -- in place if the server rejects the ride. never throws.
+  -- one full pass: ride to your spot and freeze, then random verified
+  -- units until a fresh list reads empty. the perch guard below re-holds
+  -- the freeze every cycle (a stale freeze + noclip = through the map)
+  -- and glides back on slip. rejected rides drop in place. never throws.
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
   pcall(function() glideToDropSpot() end)
@@ -3924,8 +3954,31 @@ local function dDropPass(myToken)
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   local units = 0
   local misses = {}
+  local lastRepin = 0
   for cycle = 1, 200 do
     if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+    -- perch guard: the server unanchors/pulls mid-pass, and an unanchored
+    -- noclipped rig falls through the world. re-assert every cycle, ride
+    -- back when it slips (throttled so it can't spam rides).
+    holdDropSpot()
+    do
+      local off = nil
+      pcall(function()
+        local hrp = chestHRP()
+        if hrp and hrp.Position then
+          local dx = hrp.Position.X - DropSpotX
+          local dy = hrp.Position.Y - DropSpotY
+          local dz = hrp.Position.Z - DropSpotZ
+          off = math.sqrt(dx * dx + dy * dy + dz * dz)
+        end
+      end)
+      if off ~= nil and Flags.DropSpotHeld and off > 15 and tick() - lastRepin > 3 then
+        lastRepin = tick()
+        say("Drop hold: slipped " .. math.floor(off) .. " studs - re-pinning...")
+        pcall(function() glideToDropSpot() end)
+        if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+      end
+    end
     local present = {}
     for _, itemName in ipairs(DropOrder) do
       if not isDead(itemName) then
@@ -3955,7 +4008,7 @@ local function dDropPass(myToken)
         invFrameCache = nil
         if not dDropWork() then
           setStatus("Status: drop done - arrows/fruit at 0")
-          say("Drop pass done: " .. units .. " dropped")
+          say("Drop pass done: " .. units .. " dropped" .. (Flags.DropSpotHeld and " (frozen - Release to move)" or ""))
           return units
         end
       end
@@ -4061,6 +4114,9 @@ ChestTab:AddButton({
   Callback = function()
     Flags.Auto = false
     sweepToken = sweepToken + 1
+    -- a mid-burst stop can strand the ride noclipped: restore physics too.
+    pcall(function() unfreezeNow() end)
+    pcall(function() setNoclip(false) end)
     setStatus("Status: stopped")
     say("Stopped")
   end,
@@ -4068,7 +4124,7 @@ ChestTab:AddButton({
 
 local DropsTab = Window:AddTab("Drops", "package")
 
-DropsTab:AddLabel("Rides to your spot (285.6, 21.1, 194.1), then GUI clicks, 500ms per press", "package")
+DropsTab:AddLabel("Rides to your spot (285.6, 21.1, 194.1), freezes, then drops - Release to move", "package")
 
 DropsTab:AddButton({
   Title    = "Go To Drop Spot",
@@ -4078,10 +4134,7 @@ DropsTab:AddButton({
   Callback = function()
     task.spawn(function()
       say("Going to drop spot...")
-      local ok = false
-      pcall(function() ok = glideToDropSpot() end)
-      if ok then say("At drop spot")
-      else say("Spot ride rejected - dropping where you stand") end
+      pcall(function() glideToDropSpot() end)
     end)
   end,
 })
@@ -4103,9 +4156,10 @@ UI.dropToggle = DropsTab:AddToggle({
           if dDropWork() then
             dDropPass(myToken)
           else
+            holdDropSpot()
             setStatus("Status: drop idle - nothing to drop")
           end
-          if Flags.Drop and not cancelledDrop(myToken) then task.wait(2) end
+          if Flags.Drop and not cancelledDrop(myToken) then holdDropSpot() task.wait(2) end
         end
         setStatus("Status: stopped")
       end)
@@ -4211,6 +4265,19 @@ TravelTab:AddButton({
       if ok then say("At Cairo")
       else say("Cairo ride rejected by server - move closer manually, then retry") end
     end)
+  end,
+})
+
+TravelTab:AddButton({
+  Title    = "Release",
+  Subtitle = "Unfreeze - walk around normally",
+  Icon     = "move",
+  Text     = "Release",
+  Callback = function()
+    pcall(function() unfreezeNow() end)
+    pcall(function() setNoclip(false) end)
+    setStatus("Status: released")
+    say("Released - you can move")
   end,
 })
 
