@@ -2168,6 +2168,9 @@ end
 local function glideToDropSpot()
   local hrp = chestHRP()
   if not hrp then return false end
+  -- own the rig for the ride (see holdDropSpot): stamp a self-expiring
+  -- window so the Auto guard can't pin the flight mid-move. v3.21.
+  pcall(function() Flags.rideUntil = tick() + 25 end)
   -- landing restore: the ride below runs unanchored + noclipped, which is
   -- exactly "falls off the map" if it leaks out (no collisions + no
   -- support = straight through the floor). every exit below restores
@@ -2536,6 +2539,12 @@ end
 holdDropSpot = function()
   pcall(function()
     if not Flags.DropSpotHeld then return end
+    -- a ride owns the rig while it runs: re-anchoring mid-ride (Go Spot
+    -- while Auto is on) pins limbs mid-flight and strands it. rides stamp
+    -- rideUntil; the guard resumes when it expires (self-expiring, so a
+    -- dead ride can't wedge the hold forever). never throws.
+    local nowR = tick()
+    if Flags.rideUntil ~= nil and nowR < Flags.rideUntil then return end
     local hrp = chestHRP()
     if not hrp then return end
     setDropPlatform(true)
@@ -4106,7 +4115,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.20", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.21", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4563,6 +4572,24 @@ ChestTab:AddButton({
   end,
 })
 
+-- fresh paste starts from clean physics: an old session's freeze leaves
+-- Anchored parts + perch + PlatformStand on the LIVE character, and a new
+-- paste resets Flags but NOT the character - so every ride starts pinned
+-- and reads as "teleporter broke". clear it all once at load. never throws.
+pcall(function() anchorChar(false) end)
+pcall(function() setDropPlatform(false) end)
+pcall(function() setNoclip(false) end)
+pcall(function()
+  local hrp0 = chestHRP()
+  if hrp0 ~= nil then hrp0.Anchored = false end
+end)
+pcall(function()
+  if Flags.DropPerch ~= nil then
+    pcall(function() Flags.DropPerch:Destroy() end)
+    Flags.DropPerch = nil
+  end
+end)
+
 local DropsTab = Window:AddTab("Drops", "package")
 
 DropsTab:AddLabel("Rides to your spot (285.6, 21.1, 194.1), freezes, then drops - Release to move", "package")
@@ -4681,7 +4708,7 @@ DropsTab:AddButton({
   Text     = "Diag",
   Callback = function()
     task.spawn(function()
-      say("Diag: Serene v3.20 ride check")
+      say("Diag: Serene v3.21 ride check")
       local hrp = chestHRP()
       if hrp == nil then
         say("Diag: no character HRP - respawn first")
