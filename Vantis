@@ -2256,9 +2256,8 @@ local function glideToDropSpot()
   -- force, PlatformStand forced in-loop), steered at the spot every beat
   -- at ~75 studs/s and easing inside 30. real velocity flight, not a
   -- teleport: servers that rubber-band CFrame sets still accept movement.
-  -- iteration-capped (100 beats, 12s budget): where there is no physics
-  -- to fly with, it simply never lands and the snap fallback below takes
-  -- over.
+  -- v3.17: fallback only (snap-first now), 60 beats / 6s budget with
+  -- no-progress abort: dead movers quit after ~2s instead of ~10s.
   local function iyFlyRide(target, budget)
     local landed = false
     pcall(function()
@@ -2290,8 +2289,9 @@ local function glideToDropSpot()
       local t0 = tick()
       local lastMsg = 0
       local gap0 = nil
-      for i = 1, 100 do
-        if tick() - t0 > (budget or 12) then break end
+      local stallFrom, stallGap = 0, nil
+      for i = 1, 60 do
+        if tick() - t0 > (budget or 6) then break end
         if hrp.Parent == nil then break end
         local hp, tp = nil, nil
         pcall(function()
@@ -2302,8 +2302,18 @@ local function glideToDropSpot()
         if hp == nil then break end
         local dx, dy, dz = tp.X - hp.X, tp.Y - hp.Y, tp.Z - hp.Z
         local gap = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if i == 1 then gap0 = gap end
+        if i == 1 then gap0 = gap stallFrom = i stallGap = gap end
         if gap <= 8 then landed = true break end
+        -- v3.17 no-progress abort: dead movers used to burn the full
+        -- budget (~10s) before the snap even tried. if ~2s passes with
+        -- <5 studs of progress, quit early and let the caller fall through.
+        if i - stallFrom >= 20 then
+          if stallGap ~= nil and (stallGap - gap) < 5 then
+            say("Fly stalled (" .. math.floor(gap) .. " studs) - giving up early...")
+            break
+          end
+          stallFrom = i stallGap = gap
+        end
         -- ease off inside 30 studs so it settles onto the perch instead
         -- of orbiting it.
         local spd = 75
@@ -2353,43 +2363,44 @@ local function glideToDropSpot()
     end)
     return landed
   end
-  say("Flying to drop spot (" .. math.floor(dist) .. " studs)...")
-  iyFlyRide(dest, 12)
+  -- v3.17 fast ride: snap FIRST (instant when the server allows it),
+  -- fly only as fallback for rubber-band servers. the old fly-first order
+  -- burned ~10s of movers doing nothing before the snap even tried -
+  -- that dead air is the "takes 7-10 seconds before working".
+  say("Snapping to drop spot (" .. math.floor(dist) .. " studs)...")
+  pcall(function() hrp.Anchored = false end)
+  anchorChar(false)
+  zeroMotion(hrp)
+  pcall(function()
+    if hrp.Position ~= nil and dest.Position ~= nil then
+      local hp, dp = hrp.Position, dest.Position
+      local delta = Vector3.new(dp.X - hp.X, dp.Y - hp.Y, dp.Z - hp.Z)
+      local char = hrp.Parent
+      if char ~= nil then
+        for _, dd in ipairs(char:GetDescendants()) do
+          pcall(function() dd.CFrame = dd.CFrame + delta end)
+        end
+      end
+    end
+  end)
+  pcall(function() hrp.CFrame = dest end)
+  pcall(function() hrp.Anchored = true end)
+  anchorChar(true)
+  pcall(function()
+    if hrp.Position ~= nil and dest.Position ~= nil then
+      local a, b = hrp.Position, dest.Position
+      local ex, ey, ez = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+      say("Snap placed " .. math.floor(math.sqrt(ex * ex + ey * ey + ez * ez)) .. " studs off (verifying...)")
+    end
+  end)
   task.wait(1.0)
   local d = measure()
   local arrived = d ~= nil and d <= 8
   if not arrived then
-    -- fly didn't stick (or no physics here): one atomic whole-rig snap
-    -- as last resort, frozen the same beat it lands.
-    say("Fly didn't land - snapping...")
-    pcall(function() hrp.Anchored = false end)
-    anchorChar(false)
-    zeroMotion(hrp)
-    pcall(function()
-      if hrp.Position ~= nil and dest.Position ~= nil then
-        local hp, dp = hrp.Position, dest.Position
-        local delta = Vector3.new(dp.X - hp.X, dp.Y - hp.Y, dp.Z - hp.Z)
-        local char = hrp.Parent
-        if char ~= nil then
-          for _, dd in ipairs(char:GetDescendants()) do
-            pcall(function() dd.CFrame = dd.CFrame + delta end)
-          end
-        end
-      end
-    end)
-    pcall(function() hrp.CFrame = dest end)
-    pcall(function() hrp.Anchored = true end)
-    anchorChar(true)
-    -- snap report: measured BEFORE the 1s wait, so this is pure local
-    -- authority. 0-ish off = the snap landed and the wait tests pull-back;
-    -- still ~300 off = even CFrame writes move nothing locally.
-    pcall(function()
-      if hrp.Position ~= nil and dest.Position ~= nil then
-        local a, b = hrp.Position, dest.Position
-        local ex, ey, ez = a.X - b.X, a.Y - b.Y, a.Z - b.Z
-        say("Snap placed " .. math.floor(math.sqrt(ex * ex + ey * ey + ez * ez)) .. " studs off (verifying...)")
-      end
-    end)
+    -- snap rejected (or pulled back): fall back to real velocity flight.
+    -- budget 6s with no-progress abort, so dead movers cost ~2s not ~10s.
+    say("Snap didn't hold - flying...")
+    iyFlyRide(dest, 6)
     task.wait(1.0)
     d = measure()
     arrived = d ~= nil and d <= 8
@@ -2997,8 +3008,35 @@ end
 -- DropButton (the slot's own category); global search is only the fallback.
 -- never throws.
 local function findDropButtonForSlot(slot, frame, snap)
-  -- classic search (restored): one global frame-first lookup. a per-category
-  -- ancestor walk lived here briefly and is gone.
+  -- per-category first: every ItemFrame owns its OWN DropButton, so the
+  -- first "DropButton" in tree order can belong to another category than
+  -- the clicked slot (press does nothing -> stuck -> ghost -> false
+  -- "empty"). walk up from the slot, take the nearest ancestor owning a
+  -- usable DropButton (the slot's own category); global search is fallback.
+  -- v3.18: restored (v2.4 reverted this and re-broke it). never throws.
+  if slot ~= nil then
+    local cur = nil
+    pcall(function() cur = slot.Parent end)
+    local guard = 0
+    while cur ~= nil and guard < 12 do
+      local cls = nil
+      pcall(function() cls = cur.ClassName end)
+      if cls == "PlayerGui" or cls == "DataModel" then break end
+      local b = nil
+      pcall(function()
+        if DropDiag ~= nil and DropDiag.buttonInNoVis ~= nil then
+          b = DropDiag.buttonInNoVis(cur)
+        end
+      end)
+      if b ~= nil then
+        local usable = false
+        pcall(function() usable = btnUsable(b) end)
+        if usable then return b end
+      end
+      pcall(function() cur = cur.Parent end)
+      guard = guard + 1
+    end
+  end
   return findDropButton(nil, frame, snap)
 end
 
@@ -4068,7 +4106,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.16", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.18", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4356,20 +4394,44 @@ local function dDropPass(myToken)
       end
     end
     if #present == 0 then
-      say("Bag reads empty - rebuilding to confirm...")
+      say("Arrows/fruit read empty - rebuilding to confirm...")
       invFrameCache = nil
-      refreshInventory(false)
+      local ok1 = refreshInventory(false)
       if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
       invFrameCache = nil
-      if not dDropWork() then
+      if ok1 == false then
+        -- the bag wouldn't reopen: NOT proof of empty (the scan reads a
+        -- shut/stale bag). reopen and keep going instead of declaring done.
+        say("Bag wouldn't reopen - reopen it once, drops continue")
+        setBagOpen(true)
+        invFrameCache = nil
+        task.wait(2)
+      elseif not dDropWork() then
         -- second fresh rebuild before calling it empty: one rebuild can
         -- still show ghosts on a laggy server.
-        refreshInventory(false)
+        local ok2 = refreshInventory(false)
         if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
         invFrameCache = nil
-        if not dDropWork() then
-          setStatus("Status: drop done - arrows/fruit at 0")
-          say("Drop pass done: " .. units .. " dropped" .. (Flags.DropSpotHeld and " (frozen - Release to move)" or ""))
+        if ok2 == false then
+          say("Bag wouldn't reopen on confirm - reopen it once, drops continue")
+          setBagOpen(true)
+          invFrameCache = nil
+          task.wait(2)
+        elseif not dDropWork() then
+          -- honest finish: blacklisted names were SKIPPED, not dropped, so
+          -- never claim "at 0" while skips exist (that lie is the "says
+          -- empty with lots left" report). v3.18.
+          local skipped = {}
+          for _, nm in ipairs(DropOrder) do
+            if isDead(nm) then skipped[#skipped + 1] = nm end
+          end
+          if #skipped > 0 then
+            setStatus("Status: drop done - " .. units .. " dropped, skipped: " .. table.concat(skipped, ", "))
+            say("Drop pass done: " .. units .. " dropped, SKIPPED (still showing, not dropped): " .. table.concat(skipped, ", ") .. " - hit Reset Skips to retry" .. (Flags.DropSpotHeld and " (frozen - Release to move)" or ""))
+          else
+            setStatus("Status: drop done - arrows/fruit at 0")
+            say("Drop pass done: " .. units .. " dropped" .. (Flags.DropSpotHeld and " (frozen - Release to move)" or ""))
+          end
           return units
         end
       end
@@ -4402,9 +4464,15 @@ local function dDropPass(myToken)
       elseif res == "stuck" then
         misses[itemName] = (misses[itemName] or 0) + 1
         invFrameCache = nil
-        if misses[itemName] >= 3 then
+        -- v3.18: 3 strikes condemned real items on laggy servers (one slow
+        -- Drop-button poll = one strike, three slow polls = "ghost" while
+        -- you hold plenty). 5 strikes + progress line, so a struggling
+        -- item stays visible instead of silently vanishing into "empty".
+        if misses[itemName] >= 5 then
           dropDead[itemName] = tick()
-          say("Skipping " .. itemName .. " - no Drop after 3 tries (ghost, you hold none)")
+          say("Skipping " .. itemName .. " - no Drop after 5 tries (still showing? hit Reset Skips to retry)")
+        else
+          say("Drop: no Drop button for " .. itemName .. " (" .. misses[itemName] .. "/5)")
         end
       elseif res == "bagshut" then
         -- the game shut the bag itself (teleport/death/button): reopen and
@@ -4543,7 +4611,7 @@ UI.dropToggle = DropsTab:AddToggle({
               holdDropSpot()
               local key = ""
               pcall(function() key = DropDiag.bagKey() end)
-              setStatus("Status: drop idle - nothing to drop (" .. key .. ")")
+              setStatus("Status: drop idle - no arrows/fruit to drop (" .. key .. ")")
             end
           end)
           if not ok then
@@ -4563,7 +4631,7 @@ UI.dropToggle = DropsTab:AddToggle({
 
 DropsTab:AddButton({
   Title    = "Drop All Now",
-  Subtitle = "One slow verified pass until empty",
+  Subtitle = "One slow verified pass until arrows/fruit empty",
   Icon     = "package-open",
   Text     = "Drop All",
   Callback = function()
@@ -4576,6 +4644,20 @@ DropsTab:AddButton({
     task.spawn(function()
       local n = dDropPass(myToken)
       say("Drop All done: " .. n .. " dropped")
+    end)
+  end,
+})
+
+DropsTab:AddButton({
+  Title    = "Reset Skips",
+  Subtitle = "Un-blacklists skipped items so they drop again",
+  Icon     = "rotate-ccw",
+  Text     = "Reset",
+  Callback = function()
+    task.spawn(function()
+      local n = 0
+      for k, _ in pairs(dropDead) do dropDead[k] = nil n = n + 1 end
+      say("Reset " .. n .. " skipped item(s) - run Drop All again")
     end)
   end,
 })
@@ -4599,7 +4681,7 @@ DropsTab:AddButton({
   Text     = "Diag",
   Callback = function()
     task.spawn(function()
-      say("Diag: Serene v3.16 ride check")
+      say("Diag: Serene v3.18 ride check")
       local hrp = chestHRP()
       if hrp == nil then
         say("Diag: no character HRP - respawn first")
