@@ -1630,6 +1630,26 @@ local function isDead(name)  local t = dropDead[name]
   return false
 end
 
+-- spot latch: when the server keeps ejecting you from the drop spot
+-- (pull-back, eject volume, kill zone), the guard re-flying every time
+-- turns into an endless teleport-fly-teleport ping-pong. windowed failures
+-- (2 within 60s) latch the spot as unreachable: auto-drop stops traveling
+-- and drops wherever the server keeps you. retoggling Auto, Drop All, or
+-- Go Spot clears it. never throws.
+local function recordSpotFail()
+  local now = tick()
+  if Flags.spotFailAt == nil or now - Flags.spotFailAt > 60 then
+    Flags.spotFails = 1
+  else
+    Flags.spotFails = (Flags.spotFails or 0) + 1
+  end
+  Flags.spotFailAt = now
+  if (Flags.spotFails or 0) >= 2 and not Flags.spotLatched then
+    Flags.spotLatched = true
+    say("Drop spot won't hold - dropping where you stand (retoggle Auto to retry the spot)")
+  end
+end
+
 -- any drop loop carrying an old token must stop at its next checkpoint.
 -- nil token = no cancellation (demo / one-off calls).
 local function cancelledDrop(myToken)
@@ -4085,7 +4105,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.14", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.15", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4267,14 +4287,23 @@ local function dDropPass(myToken)
   -- the freeze every cycle (a stale freeze + noclip = through the map)
   -- and glides back on slip. rejected rides drop in place. never throws.
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
-  say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
-  pcall(function() glideToDropSpot() end)
+  -- latched spot: the server won't let you stay there, so don't travel at
+  -- all - drop wherever you stand instead of ping-ponging.
+  if Flags.spotLatched then
+    say("Drop: spot latched as unreachable - dropping where you stand")
+  else
+    say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
+    local rode = false
+    pcall(function() rode = glideToDropSpot() end)
+    if not rode then recordSpotFail() end
+  end
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   openInventory()
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   local units = 0
   local misses = {}
   local lastRepin = 0
+  local saidMoved = false
   for cycle = 1, 200 do
     if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
     -- perch guard: the server unanchors/pulls mid-pass, and an unanchored
@@ -4294,9 +4323,20 @@ local function dDropPass(myToken)
       end)
       if off ~= nil and Flags.DropSpotHeld and off > 15 and tick() - lastRepin > 3 then
         lastRepin = tick()
-        say("Drop hold: slipped " .. math.floor(off) .. " studs - re-pinning...")
-        pcall(function() glideToDropSpot() end)
-        if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+        if Flags.spotLatched then
+          -- server keeps ejecting you: anchor where you are, never fight
+          -- it. drops continue here instead of ping-ponging.
+          holdDropSpot()
+          if not saidMoved then
+            saidMoved = true
+            say("Server moved you again - holding here, drops continue")
+          end
+        else
+          say("Drop hold: slipped " .. math.floor(off) .. " studs - re-pinning...")
+          pcall(function() glideToDropSpot() end)
+          if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
+          recordSpotFail()
+        end
       end
     end
     local present = {}
@@ -4466,6 +4506,9 @@ DropsTab:AddButton({
   Text     = "Go Spot",
   Callback = function()
     task.spawn(function()
+      Flags.spotFails = 0
+      Flags.spotLatched = false
+      Flags.spotFailAt = nil
       say("Going to drop spot...")
       pcall(function() glideToDropSpot() end)
     end)
@@ -4481,6 +4524,10 @@ UI.dropToggle = DropsTab:AddToggle({
     Flags.Drop = state
     dropToken = dropToken + 1
     if state then
+      -- fresh session: the spot gets a clean chance again.
+      Flags.spotFails = 0
+      Flags.spotLatched = false
+      Flags.spotFailAt = nil
       local myToken = dropToken
       task.spawn(function()
         say("Auto Drop on - slow verified passes")
@@ -4522,6 +4569,9 @@ DropsTab:AddButton({
   Callback = function()
     dropToken = dropToken + 1
     local myToken = dropToken
+    Flags.spotFails = 0
+    Flags.spotLatched = false
+    Flags.spotFailAt = nil
     say("Drop All started (slow + verified)")
     task.spawn(function()
       local n = dDropPass(myToken)
