@@ -2517,8 +2517,11 @@ end
 
 -- light maintenance between drops, anchor-only: re-assert the whole-rig
 -- hold (anchor + PlatformStand + kill fall velocity) when the spot was
--- actually reached. never travels: if the server rejected the spot, the rig
--- stays where the server keeps it instead of fighting it. never throws.
+-- actually reached. never travels, never moves the rig: any CFrame write
+-- mid-pass reads as "teleports away". if the server rejected the spot,
+-- the rig stays where the server keeps it instead of fighting it.
+-- v3.16: small-snap (2-15) removed entirely, it teleported mid-pass.
+-- never throws.
 holdDropSpot = function()
   pcall(function()
     if not Flags.DropSpotHeld then return end
@@ -2534,46 +2537,6 @@ holdDropSpot = function()
     end)
     pcall(function() hrp.Anchored = true end)
     anchorChar(true)
-    -- v3.9: small server drag gets snapped back directly; only big
-    -- slips (>15) pay for a full re-glide in the pass guard. v3.10: the
-    -- snap runs unanchored so the body follows the HRP. v3.11: the whole
-    -- rig translates by the same delta first, so nothing can be stranded
-    -- no matter what pins a limb (one beat, no waits).
-    pcall(function()
-      if hrp.Position ~= nil then
-        local dx = hrp.Position.X - DropSpotX
-        local dy = hrp.Position.Y - DropSpotY
-        local dz = hrp.Position.Z - DropSpotZ
-        local off = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if off > 2 and off <= 15 then
-          local yawRad = math.rad(DropSpotAng[2])
-          local f = CFrame.Angles(0, yawRad, 0).LookVector
-          local slope = math.tan(math.rad(math.abs(DropSpotAng[1])))
-          if slope ~= slope then slope = 0.75 end
-          local here = Vector3.new(DropSpotX, DropSpotY, DropSpotZ)
-          local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
-          local want = CFrame.lookAt(here, there)
-          pcall(function() hrp.Anchored = false end)
-          anchorChar(false)
-          pcall(function()
-            if want.Position ~= nil then
-              local hp, wp = hrp.Position, want.Position
-              local delta = Vector3.new(wp.X - hp.X, wp.Y - hp.Y, wp.Z - hp.Z)
-              local char = hrp.Parent
-              if char ~= nil then
-                for _, dd in ipairs(char:GetDescendants()) do
-                  pcall(function() dd.CFrame = dd.CFrame + delta end)
-                end
-              end
-            end
-          end)
-          hrp.CFrame = want
-          zeroMotion(hrp)
-          pcall(function() hrp.Anchored = true end)
-          anchorChar(true)
-        end
-      end
-    end)
   end)
 end
 
@@ -4105,7 +4068,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.15", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.16", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4284,18 +4247,61 @@ end
 local function dDropPass(myToken)
   -- one full pass: ride to your spot and freeze, then random verified
   -- units until a fresh list reads empty. the perch guard below re-holds
-  -- the freeze every cycle (a stale freeze + noclip = through the map)
-  -- and glides back on slip. rejected rides drop in place. never throws.
+  -- the freeze every cycle (anchor-only, never travels). rejected rides
+  -- drop in place. v3.16: no mid-pass travel at all - the old slip
+  -- re-pin glide WAS the "teleports away while dropping". never throws.
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   -- latched spot: the server won't let you stay there, so don't travel at
   -- all - drop wherever you stand instead of ping-ponging.
   if Flags.spotLatched then
     say("Drop: spot latched as unreachable - dropping where you stand")
   else
-    say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
-    local rode = false
-    pcall(function() rode = glideToDropSpot() end)
-    if not rode then recordSpotFail() end
+    local already = nil
+    pcall(function()
+      local hrp0 = chestHRP()
+      if hrp0 ~= nil and hrp0.Position ~= nil then
+        local dx = hrp0.Position.X - DropSpotX
+        local dy = hrp0.Position.Y - DropSpotY
+        local dz = hrp0.Position.Z - DropSpotZ
+        already = math.sqrt(dx * dx + dy * dy + dz * dz)
+      end
+    end)
+    if already ~= nil and already <= 15 then
+      -- already there: freeze in place, no ride. a ride from on-the-spot
+      -- reads as a teleport away + back.
+      Flags.DropSpotHeld = true
+      pcall(function()
+        local hrp0 = chestHRP()
+        if hrp0 ~= nil then hrp0.Anchored = true end
+      end)
+      anchorChar(true)
+      setDropPlatform(true)
+      setNoclip(false)
+      pcall(function()
+        local perch = Flags.DropPerch
+        local alive = false
+        if perch ~= nil then pcall(function() alive = perch.Parent ~= nil end) end
+        if not alive then
+          local part = Instance.new("Part")
+          part.Name = "SerenePerch"
+          pcall(function() part.Size = Vector3.new(24, 1, 24) end)
+          pcall(function() part.Transparency = 1 end)
+          pcall(function() part.CanCollide = true end)
+          pcall(function() part.Anchored = true end)
+          pcall(function()
+            part.CFrame = CFrame.new(DropSpotX, DropSpotY - 4, DropSpotZ)
+          end)
+          pcall(function() part.Parent = workspace end)
+          Flags.DropPerch = part
+        end
+      end)
+      say("Already at spot - holding, dropping now")
+    else
+      say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
+      local rode = false
+      pcall(function() rode = glideToDropSpot() end)
+      if not rode then recordSpotFail() end
+    end
   end
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   openInventory()
@@ -4307,8 +4313,8 @@ local function dDropPass(myToken)
   for cycle = 1, 200 do
     if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
     -- perch guard: the server unanchors/pulls mid-pass, and an unanchored
-    -- noclipped rig falls through the world. re-assert every cycle, ride
-    -- back when it slips (throttled so it can't spam rides).
+    -- rig falls without its anchor. re-assert anchor every cycle, never
+    -- ride back (v3.16: rides mid-pass ARE the teleport-away).
     holdDropSpot()
     do
       local off = nil
@@ -4323,19 +4329,13 @@ local function dDropPass(myToken)
       end)
       if off ~= nil and Flags.DropSpotHeld and off > 15 and tick() - lastRepin > 3 then
         lastRepin = tick()
-        if Flags.spotLatched then
-          -- server keeps ejecting you: anchor where you are, never fight
-          -- it. drops continue here instead of ping-ponging.
-          holdDropSpot()
-          if not saidMoved then
-            saidMoved = true
-            say("Server moved you again - holding here, drops continue")
-          end
-        else
-          say("Drop hold: slipped " .. math.floor(off) .. " studs - re-pinning...")
-          pcall(function() glideToDropSpot() end)
-          if cancelledDrop(myToken) then setStatus("Status: stopped") return units end
-          recordSpotFail()
+        -- v3.16: never travel mid-pass. the old re-pin glide here WAS the
+        -- "teleports away while dropping". just re-anchor where you are,
+        -- drops continue. one line per pass so the log stays readable.
+        holdDropSpot()
+        if not saidMoved then
+          saidMoved = true
+          say("Server moved you " .. math.floor(off) .. " studs - holding here, drops continue")
         end
       end
     end
@@ -4599,7 +4599,7 @@ DropsTab:AddButton({
   Text     = "Diag",
   Callback = function()
     task.spawn(function()
-      say("Diag: Serene v3.14 ride check")
+      say("Diag: Serene v3.16 ride check")
       local hrp = chestHRP()
       if hrp == nil then
         say("Diag: no character HRP - respawn first")
