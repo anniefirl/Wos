@@ -3190,6 +3190,51 @@ end
 function DropDiag.popupConfirm()
   local pg = getPlayerGui()
   if not pg then return nil end
+  -- popup root cache: the full-PlayerGui scan below is the single slowest
+  -- step per drop unit on big games (seconds on mobile), and it runs twice
+  -- per unit. once a popup is found, re-check just that subtree first;
+  -- full scan only on cache miss (rebuilt popup = dead root). never throws.
+  do
+    local cached = nil
+    pcall(function() cached = DropDiag.popupRoot end)
+    if cached ~= nil then
+      local alive = false
+      pcall(function() alive = cached.Parent ~= nil end)
+      if not alive then
+        pcall(function() DropDiag.popupRoot = nil end)
+      else
+        local inner = nil
+        pcall(function() inner = cached:GetDescendants() end)
+        if inner then
+          for _, b in ipairs(inner) do
+            local bc = b.ClassName
+            if bc == "TextButton" or bc == "ImageButton" then
+              local bt = ""
+              pcall(function() bt = string.lower(tostring(b.Text or "")) end)
+              local bn = ""
+              pcall(function() bn = string.lower(tostring(b.Name or "")) end)
+              if string.find(bt, "confirm", 1, true) or bn == "confirm" or bn == "yes" then
+                local vis = true
+                pcall(function()
+                  if b.Visible == false then vis = false return end
+                  local c2 = b.Parent
+                  local g2 = 0
+                  while c2 ~= nil and g2 < 12 do
+                    local cc = c2.ClassName
+                    if cc == "PlayerGui" or cc == "DataModel" then break end
+                    if c2.Visible == false then vis = false break end
+                    c2 = c2.Parent
+                    g2 = g2 + 1
+                  end
+                end)
+                if vis then return b end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
   local all = nil
   pcall(function() all = pg:GetDescendants() end)
   if not all then return nil end
@@ -3229,7 +3274,11 @@ function DropDiag.popupConfirm()
                       g2 = g2 + 1
                     end
                   end)
-                  if vis then return b end
+                  if vis then
+                    -- remember this popup's subtree for the cache above.
+                    pcall(function() DropDiag.popupRoot = root end)
+                    return b
+                  end
                 end
               end
             end
@@ -4146,7 +4195,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.22", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.23", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4382,7 +4431,15 @@ local function dDropPass(myToken)
     end
   end
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
-  openInventory()
+  -- the Auto toggle already opened the bag before the loop: reopening here
+  -- costs another full open cycle (button scan + up to 3 attempts + waits)
+  -- before the first drop. skip it when the frame already reads open. v3.23.
+  do
+    local g0 = getInvFrame()
+    local open0 = false
+    pcall(function() open0 = g0 ~= nil and isGuiOpen(g0) end)
+    if not open0 then openInventory() end
+  end
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   local units = 0
   local misses = {}
@@ -4739,7 +4796,7 @@ DropsTab:AddButton({
   Text     = "Diag",
   Callback = function()
     task.spawn(function()
-      say("Diag: Serene v3.22 ride check")
+      say("Diag: Serene v3.23 ride check")
       local hrp = chestHRP()
       if hrp == nil then
         say("Diag: no character HRP - respawn first")
