@@ -2168,9 +2168,6 @@ end
 local function glideToDropSpot()
   local hrp = chestHRP()
   if not hrp then return false end
-  -- own the rig for the ride (see holdDropSpot): stamp a self-expiring
-  -- window so the Auto guard can't pin the flight mid-move. v3.21.
-  pcall(function() Flags.rideUntil = tick() + 25 end)
   -- landing restore: the ride below runs unanchored + noclipped, which is
   -- exactly "falls off the map" if it leaks out (no collisions + no
   -- support = straight through the floor). every exit below restores
@@ -2254,13 +2251,13 @@ local function glideToDropSpot()
     end)
     return dd
   end
-  -- v3.22 user-flight movers: the provided FLIGHT script (proven live) uses
-  -- BodyVelocity MaxForce 1e5 + BodyGyro MaxTorque 1e5, steered EVERY
-  -- RenderStepped frame - NOT 9e9 forces at 10Hz. absurd forces likely get
-  -- clamped/stripped server-side (= dead movers), and 10Hz corrections lose
-  -- to pull-back where per-frame wins. mirrored: 1e5 forces, per-frame
-  -- autopilot toward the spot (~75 studs/s, easing inside 30), PlatformStand
-  -- forced per-frame. snap-first order kept; this is the fly fallback.
+  -- v3.13 IY-;fly ride FIRST: Infinite Yield's ;fly movers (BodyGyro +
+  -- BodyVelocity, DarkNetworks 5.9.3 sFLY: BG P 9e4 / 9e9 torque, BV 9e9
+  -- force, PlatformStand forced in-loop), steered at the spot every beat
+  -- at ~75 studs/s and easing inside 30. real velocity flight, not a
+  -- teleport: servers that rubber-band CFrame sets still accept movement.
+  -- v3.17: fallback only (snap-first now), 60 beats / 6s budget with
+  -- no-progress abort: dead movers quit after ~2s instead of ~10s.
   local function iyFlyRide(target, budget)
     local landed = false
     pcall(function()
@@ -2277,62 +2274,24 @@ local function glideToDropSpot()
       pcall(function()
         bg = Instance.new("BodyGyro")
         bv = Instance.new("BodyVelocity")
-        -- user's proven values: modest forces the server accepts.
-        bg.maxTorque = Vector3.new(1e5, 1e5, 1e5)
-        bg.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+        bg.P = 9e4
+        bg.maxTorque = Vector3.new(9e9, 9e9, 9e9)
+        bg.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
         bg.cframe = hrp.CFrame
         bg.CFrame = hrp.CFrame
         bg.Parent = hrp
         bv.velocity = Vector3.new(0, 0, 0)
         bv.Velocity = Vector3.new(0, 0, 0)
-        bv.maxForce = Vector3.new(1e5, 1e5, 1e5)
-        bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+        bv.maxForce = Vector3.new(9e9, 9e9, 9e9)
+        bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
         bv.Parent = hrp
-      end)
-      -- per-frame autopilot (user's FLIGHT loop, pointed at the spot): runs
-      -- every RenderStepped, so corrections land at ~60Hz instead of 10Hz.
-      -- the 0.1s watcher loop below only observes (arrival/progress/stall).
-      -- never throws; a dead hook just means no movement (stall guard fires).
-      local flyConn = nil
-      pcall(function()
-        local rs = RunService
-        if rs ~= nil and rs.RenderStepped ~= nil then
-          flyConn = rs.RenderStepped:Connect(function()
-            pcall(function()
-              if hrp.Parent == nil then return end
-              if bv == nil or bg == nil then return end
-              local hp, tp = nil, nil
-              if hrp.Position ~= nil and target.Position ~= nil then
-                hp = hrp.Position tp = target.Position
-              end
-              if hp == nil or tp == nil then return end
-              local dx, dy, dz = tp.X - hp.X, tp.Y - hp.Y, tp.Z - hp.Z
-              local gap = math.sqrt(dx * dx + dy * dy + dz * dz)
-              if gap > 0.001 then
-                local spd = 75
-                if gap < 30 then spd = math.max(12, gap * 1.5) end
-                local inv = 1 / gap
-                local v = Vector3.new(dx * inv * spd, dy * inv * spd, dz * inv * spd)
-                bv.velocity = v
-                bv.Velocity = v
-              end
-              bg.cframe = target
-              bg.CFrame = target
-              pcall(function()
-                local h2 = getHumanoid()
-                if h2 ~= nil then h2.PlatformStand = true end
-              end)
-              hrp.Anchored = false
-            end)
-          end)
-        end
       end)
       local t0 = tick()
       local lastMsg = 0
       local gap0 = nil
-      local stallFrom, stallGap, stallStrikes = 0, nil, 0
-      for i = 1, 120 do
-        if tick() - t0 > (budget or 12) then break end
+      local stallFrom, stallGap = 0, nil
+      for i = 1, 60 do
+        if tick() - t0 > (budget or 6) then break end
         if hrp.Parent == nil then break end
         local hp, tp = nil, nil
         pcall(function()
@@ -2345,23 +2304,34 @@ local function glideToDropSpot()
         local gap = math.sqrt(dx * dx + dy * dy + dz * dz)
         if i == 1 then gap0 = gap stallFrom = i stallGap = gap end
         if gap <= 8 then landed = true break end
-        -- patient stall guard: working movers at 60Hz show progress in the
-        -- first window; abort only after THREE straight stalled 2s windows
-        -- (~6s of <5 progress). dead hook quits instead of burning 12s.
+        -- v3.17 no-progress abort: dead movers used to burn the full
+        -- budget (~10s) before the snap even tried. if ~2s passes with
+        -- <5 studs of progress, quit early and let the caller fall through.
         if i - stallFrom >= 20 then
           if stallGap ~= nil and (stallGap - gap) < 5 then
-            stallStrikes = stallStrikes + 1
-            if stallStrikes >= 3 then
-              say("Fly stalled (" .. math.floor(gap) .. " studs) - giving up early...")
-              break
-            end
-          else
-            stallStrikes = 0
+            say("Fly stalled (" .. math.floor(gap) .. " studs) - giving up early...")
+            break
           end
           stallFrom = i stallGap = gap
         end
-        -- something (server anti-exploit, old freeze) may re-pin limbs
-        -- mid-flight: keep the whole rig free while the autopilot steers.
+        -- ease off inside 30 studs so it settles onto the perch instead
+        -- of orbiting it.
+        local spd = 75
+        if gap < 30 then spd = math.max(12, gap * 1.5) end
+        pcall(function()
+          local inv = 1 / gap
+          local v = Vector3.new(dx * inv * spd, dy * inv * spd, dz * inv * spd)
+          bv.velocity = v
+          bv.Velocity = v
+        end)
+        pcall(function()
+          if hum ~= nil then hum.PlatformStand = true end
+          -- something (server anti-exploit, old freeze) may re-pin limbs
+          -- mid-flight: keep the root free every beat, whole rig every 10.
+          hrp.Anchored = false
+          bg.cframe = target
+          bg.CFrame = target
+        end)
         if i % 10 == 0 then anchorChar(false) end
         if tick() - lastMsg > 2 then
           lastMsg = tick()
@@ -2369,10 +2339,6 @@ local function glideToDropSpot()
         end
         task.wait(0.1)
       end
-      -- stop the autopilot FIRST so it can't fight the freeze below.
-      pcall(function()
-        if flyConn ~= nil then flyConn:Disconnect() end
-      end)
       pcall(function() if bg ~= nil then bg:Destroy() end end)
       pcall(function() if bv ~= nil then bv:Destroy() end end)
       pcall(function()
@@ -2434,7 +2400,7 @@ local function glideToDropSpot()
     -- snap rejected (or pulled back): fall back to real velocity flight.
     -- budget 6s with no-progress abort, so dead movers cost ~2s not ~10s.
     say("Snap didn't hold - flying...")
-    iyFlyRide(dest, 12)
+    iyFlyRide(dest, 6)
     task.wait(1.0)
     d = measure()
     arrived = d ~= nil and d <= 8
@@ -2570,12 +2536,6 @@ end
 holdDropSpot = function()
   pcall(function()
     if not Flags.DropSpotHeld then return end
-    -- a ride owns the rig while it runs: re-anchoring mid-ride (Go Spot
-    -- while Auto is on) pins limbs mid-flight and strands it. rides stamp
-    -- rideUntil; the guard resumes when it expires (self-expiring, so a
-    -- dead ride can't wedge the hold forever). never throws.
-    local nowR = tick()
-    if Flags.rideUntil ~= nil and nowR < Flags.rideUntil then return end
     local hrp = chestHRP()
     if not hrp then return end
     setDropPlatform(true)
@@ -4195,7 +4155,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.23", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.24", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4433,7 +4393,7 @@ local function dDropPass(myToken)
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
   -- the Auto toggle already opened the bag before the loop: reopening here
   -- costs another full open cycle (button scan + up to 3 attempts + waits)
-  -- before the first drop. skip it when the frame already reads open. v3.23.
+  -- before the first drop. skip it when the frame already reads open. v3.24.
   do
     local g0 = getInvFrame()
     local open0 = false
@@ -4660,24 +4620,6 @@ ChestTab:AddButton({
   end,
 })
 
--- fresh paste starts from clean physics: an old session's freeze leaves
--- Anchored parts + perch + PlatformStand on the LIVE character, and a new
--- paste resets Flags but NOT the character - so every ride starts pinned
--- and reads as "teleporter broke". clear it all once at load. never throws.
-pcall(function() anchorChar(false) end)
-pcall(function() setDropPlatform(false) end)
-pcall(function() setNoclip(false) end)
-pcall(function()
-  local hrp0 = chestHRP()
-  if hrp0 ~= nil then hrp0.Anchored = false end
-end)
-pcall(function()
-  if Flags.DropPerch ~= nil then
-    pcall(function() Flags.DropPerch:Destroy() end)
-    Flags.DropPerch = nil
-  end
-end)
-
 local DropsTab = Window:AddTab("Drops", "package")
 
 DropsTab:AddLabel("Rides to your spot (285.6, 21.1, 194.1), freezes, then drops - Release to move", "package")
@@ -4796,7 +4738,7 @@ DropsTab:AddButton({
   Text     = "Diag",
   Callback = function()
     task.spawn(function()
-      say("Diag: Serene v3.23 ride check")
+      say("Diag: Serene v3.18 ride check")
       local hrp = chestHRP()
       if hrp == nil then
         say("Diag: no character HRP - respawn first")
