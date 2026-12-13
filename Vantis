@@ -81,7 +81,7 @@ local SKILL_LIST = {"M1", "M2", "E", "R", "G", "C", "X", "V"}
 
 local Flags = { Drop = false, NpcFarm = false, Combo = false, NoV = false,
   MultiDrop = false, DropSpotHeld = false, HideLogs = false, DropPerch = nil,
-  DropsLoaded = false, NpcHeight = 5, FarmMethod = "Instant",
+  DropsLoaded = false, NpcHeight = 5, FarmMethod = "Instant", DropTarget = "",
   Skills = { M1 = true, M2 = true, E = true, R = true,
     G = true, C = true, X = true, V = true } }
 
@@ -2145,6 +2145,83 @@ end
 -- and drops run wherever the server keeps the rig. never throws.
 local DropSpotX, DropSpotY, DropSpotZ = 285.638, 21.081, 194.147
 local DropSpotAng = {-37.16, -174.97} -- pitch, yaw deg (copy-spot 2026-11-30)
+-- drop-to-player (v3.26): when Flags.DropTarget names someone in-game, drop
+-- passes fly to 1 stud in front of them instead of the fixed copy-spot.
+-- x/y/z snapshot per pass/ride; frozen = where the freeze actually landed
+-- (guard reference). one table, not locals: the main chunk is near Lua's
+-- 200-local cap. never throws.
+local DropTo = {x = DropSpotX, y = DropSpotY, z = DropSpotZ, player = false}
+function DropTo.targetHRP(plr)
+  local char = nil
+  pcall(function() if plr ~= nil then char = plr.Character end end)
+  if char == nil then return nil end
+  local hrp = nil
+  pcall(function() hrp = char:FindFirstChild("HumanoidRootPart") end)
+  if hrp then return hrp end
+  pcall(function() hrp = char:FindFirstChild("UpperTorso") end)
+  if hrp then return hrp end
+  pcall(function() hrp = char:FindFirstChild("Torso") end)
+  return hrp
+end
+-- returns player, hrp (or nil, nil). exact name wins, then substring.
+function DropTo.find()
+  local want = ""
+  pcall(function() want = string.lower(tostring(Flags.DropTarget or "")) end)
+  want = string.gsub(want, "^%s*(.-)%s*$", "%1")
+  if want == "" then return nil, nil end
+  local list = nil
+  pcall(function()
+    if Players ~= nil then list = Players:GetPlayers() end
+  end)
+  if list == nil or type(list) ~= "table" then return nil, nil end
+  local sub, subHrp = nil, nil
+  for _, p in ipairs(list) do
+    if p ~= LP then
+      local nm = ""
+      pcall(function() nm = string.lower(tostring(p.Name or "")) end)
+      if nm ~= "" then
+        if nm == want then
+          return p, DropTo.targetHRP(p)
+        elseif sub == nil and string.find(nm, want, 1, true) then
+          sub, subHrp = p, DropTo.targetHRP(p)
+        end
+      end
+    end
+  end
+  if sub ~= nil and subHrp ~= nil then return sub, subHrp end
+  return nil, nil
+end
+function DropTo.snapshot()
+  DropTo.x, DropTo.y, DropTo.z = DropSpotX, DropSpotY, DropSpotZ
+  DropTo.player, DropTo.name, DropTo.fx, DropTo.fz = false, nil, nil, nil
+  local want = ""
+  pcall(function() want = string.lower(tostring(Flags.DropTarget or "")) end)
+  want = string.gsub(want, "^%s*(.-)%s*$", "%1")
+  if want == "" then return end
+  local tp, thrp = DropTo.find()
+  if thrp == nil then
+    -- nag at most every 30s: the auto loop snapshots every pass.
+    local now = tick()
+    if Flags.lastTargetNag == nil or now - Flags.lastTargetNag > 30 then
+      Flags.lastTargetNag = now
+      say("Drop target '" .. tostring(Flags.DropTarget or "") .. "' not here - using fixed spot")
+    end
+    return
+  end
+  local fx, fz = 0, 1
+  pcall(function()
+    local lv = thrp.CFrame.LookVector
+    if lv ~= nil and lv.X ~= nil then fx, fz = lv.X, lv.Z end
+  end)
+  local fl = math.sqrt(fx * fx + fz * fz)
+  if fl > 0.001 then fx, fz = fx / fl, fz / fl else fx, fz = 0, 1 end
+  local nm = "?"
+  pcall(function() nm = tostring(tp.Name) end)
+  pcall(function()
+    DropTo.x, DropTo.y, DropTo.z = thrp.Position.X + fx * 1, thrp.Position.Y, thrp.Position.Z + fz * 1
+    DropTo.player, DropTo.name, DropTo.fx, DropTo.fz = true, nm, fx, fz
+  end)
+end
 -- Cairo teleporter spot (copy-spot 2026-11-30, yaw 171.09, level).
 local CairoSpot = {x = -4644.431, y = 14.003, z = -689.372, ry = 171.09}
 
@@ -2168,6 +2245,12 @@ end
 local function glideToDropSpot()
   local hrp = chestHRP()
   if not hrp then return false end
+  -- own the rig for the ride: the Auto guard re-anchors every cycle and
+  -- would pin the flight mid-move. holdDropSpot yields while this holds.
+  pcall(function() Flags.rideUntil = tick() + 25 end)
+  -- drop-to-player: this ride's destination (fixed spot, or 1 stud in
+  -- front of the named player). v3.26.
+  DropTo.snapshot()
   -- landing restore: the ride below runs unanchored + noclipped, which is
   -- exactly "falls off the map" if it leaks out (no collisions + no
   -- support = straight through the floor). every exit below restores
@@ -2207,13 +2290,19 @@ local function glideToDropSpot()
   -- Euler round-trip rebuilds pitch-up instead of pitch-down.
   local dest = nil
   pcall(function()
-    local yawRad = math.rad(DropSpotAng[2])
-    local f = CFrame.Angles(0, yawRad, 0).LookVector
-    local slope = math.tan(math.rad(math.abs(DropSpotAng[1])))
-    if slope ~= slope then slope = 0.75 end
-    local here = Vector3.new(DropSpotX, DropSpotY, DropSpotZ)
-    local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
-    dest = CFrame.lookAt(here, there)
+    local here = Vector3.new(DropTo.x, DropTo.y, DropTo.z)
+    if DropTo.player then
+      -- face the player, tilted slightly down toward their feet.
+      local fx, fz = DropTo.fx or 0, DropTo.fz or 1
+      dest = CFrame.lookAt(here, here + Vector3.new(-fx * 10, -4, -fz * 10))
+    else
+      local yawRad = math.rad(DropSpotAng[2])
+      local f = CFrame.Angles(0, yawRad, 0).LookVector
+      local slope = math.tan(math.rad(math.abs(DropSpotAng[1])))
+      if slope ~= slope then slope = 0.75 end
+      local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
+      dest = CFrame.lookAt(here, there)
+    end
   end)
   if dest == nil then
     Flags.DropSpotHeld = false
@@ -2230,11 +2319,19 @@ local function glideToDropSpot()
     local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z
     dist = math.sqrt(dx * dx + dy * dy + dz * dz)
   end)
-  say("Riding to drop spot (" .. math.floor(dist) .. " studs)...")
+  if DropTo.player then
+    say("Flying to " .. (DropTo.name or "?") .. " (" .. math.floor(dist) .. " studs)...")
+  else
+    say("Riding to drop spot (" .. math.floor(dist) .. " studs)...")
+  end
   if dist > 2000 then
     Flags.DropSpotHeld = false
     restoreStand()
-    say("Drop spot too far - dropping where you stand")
+    if DropTo.player then
+      say("Target " .. (DropTo.name or "?") .. " too far (" .. math.floor(dist) .. " studs) - dropping where you stand")
+    else
+      say("Drop spot too far - dropping where you stand")
+    end
     return false
   end
   -- shared verify reader: re-reads after a full second so a server
@@ -2243,12 +2340,33 @@ local function glideToDropSpot()
     local dd = nil
     pcall(function()
       if hrp.Position ~= nil then
-        local dx = hrp.Position.X - DropSpotX
-        local dy = hrp.Position.Y - DropSpotY
-        local dz = hrp.Position.Z - DropSpotZ
+        local dx = hrp.Position.X - DropTo.x
+        local dy = hrp.Position.Y - DropTo.y
+        local dz = hrp.Position.Z - DropTo.z
         dd = math.sqrt(dx * dx + dy * dy + dz * dz)
       end
     end)
+    return dd
+  end
+  -- replication-window hold (POV-only fix): after a CFrame set the server
+  -- needs ~1s to accept it. the old order anchored FIRST, pinning the
+  -- assembly before the update landed - the server kept the old spot while
+  -- you saw the new one. hold UNANCHORED on a zero-velocity mover instead
+  -- (gravity-proof hover, no teleport signature), then measure. never throws.
+  local function holdVerify(beats)
+    local hbv = nil
+    pcall(function()
+      hbv = Instance.new("BodyVelocity")
+      hbv.velocity = Vector3.new(0, 0, 0)
+      hbv.Velocity = Vector3.new(0, 0, 0)
+      hbv.maxForce = Vector3.new(1e5, 1e5, 1e5)
+      hbv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+      hbv.Parent = hrp
+    end)
+    for i = 1, (beats or 10) do task.wait(0.1) end
+    local dd = measure()
+    pcall(function() if hbv ~= nil then hbv:Destroy() end end)
+    zeroMotion(hrp)
     return dd
   end
   -- v3.13 IY-;fly ride FIRST: Infinite Yield's ;fly movers (BodyGyro +
@@ -2258,6 +2376,12 @@ local function glideToDropSpot()
   -- teleport: servers that rubber-band CFrame sets still accept movement.
   -- v3.17: fallback only (snap-first now), 60 beats / 6s budget with
   -- no-progress abort: dead movers quit after ~2s instead of ~10s.
+  -- v3.25 server-visible fly (user's working FLIGHT values: 1e5 forces,
+  -- steered every render frame): gradual velocity movement the server's
+  -- physics accepts, instead of an instant CFrame the server reverts
+  -- ("works in my POV, not the server"). the watcher only observes
+  -- (arrival <= 8, progress log, patient stall guard, 12s budget); the
+  -- autopilot disconnects before the freeze. never throws.
   local function iyFlyRide(target, budget)
     local landed = false
     pcall(function()
@@ -2274,25 +2398,64 @@ local function glideToDropSpot()
       pcall(function()
         bg = Instance.new("BodyGyro")
         bv = Instance.new("BodyVelocity")
-        bg.P = 9e4
-        bg.maxTorque = Vector3.new(9e9, 9e9, 9e9)
-        bg.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+        bg.P = 1e5
+        bg.maxTorque = Vector3.new(1e5, 1e5, 1e5)
+        bg.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
         bg.cframe = hrp.CFrame
         bg.CFrame = hrp.CFrame
         bg.Parent = hrp
         bv.velocity = Vector3.new(0, 0, 0)
         bv.Velocity = Vector3.new(0, 0, 0)
-        bv.maxForce = Vector3.new(9e9, 9e9, 9e9)
-        bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+        bv.maxForce = Vector3.new(1e5, 1e5, 1e5)
+        bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
         bv.Parent = hrp
+      end)
+      local function steerNow()
+        pcall(function()
+          if hrp.Parent == nil then return end
+          if hrp.Position == nil or target.Position == nil then return end
+          local dx = target.Position.X - hrp.Position.X
+          local dy = target.Position.Y - hrp.Position.Y
+          local dz = target.Position.Z - hrp.Position.Z
+          local gap = math.sqrt(dx * dx + dy * dy + dz * dz)
+          local vx, vy, vz = 0, 0, 0
+          if gap > 8 then
+            local spd = 75
+            if gap < 30 then spd = math.max(12, gap * 1.5) end
+            local inv = 1 / gap
+            vx, vy, vz = dx * inv * spd, dy * inv * spd, dz * inv * spd
+          end
+          if bv ~= nil then
+            bv.velocity = Vector3.new(vx, vy, vz)
+            bv.Velocity = Vector3.new(vx, vy, vz)
+          end
+          local hum2 = getHumanoid()
+          if hum2 ~= nil then hum2.PlatformStand = true end
+          hrp.Anchored = false
+          if bg ~= nil then
+            bg.cframe = target
+            bg.CFrame = target
+          end
+        end)
+      end
+      -- per-frame autopilot: holds velocity on the spot between watcher
+      -- beats (10Hz steering alone loses to pull-back on laggy servers).
+      local steerConn = nil
+      pcall(function()
+        local sig = nil
+        if RunService ~= nil then
+          sig = RunService.RenderStepped or RunService.Heartbeat or RunService.Stepped
+        end
+        if sig ~= nil then steerConn = sig:Connect(function() steerNow() end) end
       end)
       local t0 = tick()
       local lastMsg = 0
       local gap0 = nil
       local stallFrom, stallGap = 0, nil
-      for i = 1, 60 do
-        if tick() - t0 > (budget or 6) then break end
+      for i = 1, 120 do
+        if budget ~= nil and tick() - t0 > budget then break end
         if hrp.Parent == nil then break end
+        steerNow()
         local hp, tp = nil, nil
         pcall(function()
           if hrp.Position ~= nil and target.Position ~= nil then
@@ -2304,9 +2467,8 @@ local function glideToDropSpot()
         local gap = math.sqrt(dx * dx + dy * dy + dz * dz)
         if i == 1 then gap0 = gap stallFrom = i stallGap = gap end
         if gap <= 8 then landed = true break end
-        -- v3.17 no-progress abort: dead movers used to burn the full
-        -- budget (~10s) before the snap even tried. if ~2s passes with
-        -- <5 studs of progress, quit early and let the caller fall through.
+        -- patient stall guard: movers are slow to engage on laggy servers,
+        -- so only quit after ~6s of <5 studs progress (3 windows).
         if i - stallFrom >= 20 then
           if stallGap ~= nil and (stallGap - gap) < 5 then
             say("Fly stalled (" .. math.floor(gap) .. " studs) - giving up early...")
@@ -2314,31 +2476,30 @@ local function glideToDropSpot()
           end
           stallFrom = i stallGap = gap
         end
-        -- ease off inside 30 studs so it settles onto the perch instead
-        -- of orbiting it.
-        local spd = 75
-        if gap < 30 then spd = math.max(12, gap * 1.5) end
-        pcall(function()
-          local inv = 1 / gap
-          local v = Vector3.new(dx * inv * spd, dy * inv * spd, dz * inv * spd)
-          bv.velocity = v
-          bv.Velocity = v
-        end)
-        pcall(function()
-          if hum ~= nil then hum.PlatformStand = true end
-          -- something (server anti-exploit, old freeze) may re-pin limbs
-          -- mid-flight: keep the root free every beat, whole rig every 10.
-          hrp.Anchored = false
-          bg.cframe = target
-          bg.CFrame = target
-        end)
-        if i % 10 == 0 then anchorChar(false) end
         if tick() - lastMsg > 2 then
           lastMsg = tick()
-          say("Flying to drop spot (" .. math.floor(gap) .. " studs)...")
+          if DropTo.player then
+            say("Flying to " .. (DropTo.name or "?") .. " (" .. math.floor(gap) .. " studs)...")
+          else
+            say("Flying to drop spot (" .. math.floor(gap) .. " studs)...")
+          end
         end
+        if i % 10 == 0 then anchorChar(false) end
         task.wait(0.1)
       end
+      -- settle: hover on the spot so the server tracks the arrival, then
+      -- verify UNANCHORED (anchoring first is what masked pull-back).
+      if landed then
+        for i = 1, 10 do steerNow() task.wait(0.1) end
+        pcall(function()
+          if hrp.Position ~= nil and target.Position ~= nil then
+            local a, b = hrp.Position, target.Position
+            local ex, ey, ez = a.X - b.X, a.Y - b.Y, a.Z - b.Z
+            if math.sqrt(ex * ex + ey * ey + ez * ez) > 8 then landed = false end
+          end
+        end)
+      end
+      pcall(function() if steerConn ~= nil then steerConn:Disconnect() end end)
       pcall(function() if bg ~= nil then bg:Destroy() end end)
       pcall(function() if bv ~= nil then bv:Destroy() end end)
       pcall(function()
@@ -2346,11 +2507,9 @@ local function glideToDropSpot()
         if hum2 ~= nil then hum2.PlatformStand = true end
       end)
       zeroMotion(hrp)
-      pcall(function() hrp.Anchored = true end)
-      anchorChar(true)
       -- flight report: how far the root ACTUALLY moved. 0 of 302 = the
       -- movers do nothing locally (pinned limbs / stripped movers), NOT a
-      -- server pull-back - that shows up in the 1s verify instead.
+      -- server pull-back - that shows up in the settle verify instead.
       pcall(function()
         if hrp.Position ~= nil and target.Position ~= nil then
           local a, b = hrp.Position, target.Position
@@ -2367,7 +2526,11 @@ local function glideToDropSpot()
   -- fly only as fallback for rubber-band servers. the old fly-first order
   -- burned ~10s of movers doing nothing before the snap even tried -
   -- that dead air is the "takes 7-10 seconds before working".
-  say("Snapping to drop spot (" .. math.floor(dist) .. " studs)...")
+  if DropTo.player then
+    say("Snapping in front of " .. (DropTo.name or "?") .. " (" .. math.floor(dist) .. " studs)...")
+  else
+    say("Snapping to drop spot (" .. math.floor(dist) .. " studs)...")
+  end
   pcall(function() hrp.Anchored = false end)
   anchorChar(false)
   zeroMotion(hrp)
@@ -2384,8 +2547,6 @@ local function glideToDropSpot()
     end
   end)
   pcall(function() hrp.CFrame = dest end)
-  pcall(function() hrp.Anchored = true end)
-  anchorChar(true)
   pcall(function()
     if hrp.Position ~= nil and dest.Position ~= nil then
       local a, b = hrp.Position, dest.Position
@@ -2393,17 +2554,17 @@ local function glideToDropSpot()
       say("Snap placed " .. math.floor(math.sqrt(ex * ex + ey * ey + ez * ez)) .. " studs off (verifying...)")
     end
   end)
-  task.wait(1.0)
-  local d = measure()
+  -- unanchored verify (POV-only fix): hold the hover ~1s so the server can
+  -- accept the CFrame BEFORE anything anchors. a pull-back fails here
+  -- honestly instead of freezing on a local lie.
+  local d = holdVerify(10)
   local arrived = d ~= nil and d <= 8
   if not arrived then
     -- snap rejected (or pulled back): fall back to real velocity flight.
     -- budget 6s with no-progress abort, so dead movers cost ~2s not ~10s.
     say("Snap didn't hold - flying...")
-    iyFlyRide(dest, 6)
-    task.wait(1.0)
+    arrived = iyFlyRide(dest, 6)
     d = measure()
-    arrived = d ~= nil and d <= 8
   end
   if arrived then
     -- freeze on the perch: the spot is a mid-air hover pose, so standing
@@ -2427,7 +2588,7 @@ local function glideToDropSpot()
         pcall(function() part.CanCollide = true end)
         pcall(function() part.Anchored = true end)
         pcall(function()
-          part.CFrame = CFrame.new(DropSpotX, DropSpotY - 4, DropSpotZ)
+          part.CFrame = CFrame.new(DropTo.x, DropTo.y - 4, DropTo.z)
         end)
         pcall(function() part.Parent = workspace end)
         Flags.DropPerch = part
@@ -2436,7 +2597,14 @@ local function glideToDropSpot()
       end
     end)
     Flags.DropSpotHeld = true
-    say("Frozen at drop spot - Release to move")
+    pcall(function()
+      DropTo.frozen = {x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z}
+    end)
+    if DropTo.player then
+      say("Frozen in front of " .. (DropTo.name or "?") .. " - Release to move")
+    else
+      say("Frozen at drop spot - Release to move")
+    end
   else
     -- ride back to where you started BEFORE handing physics back (the
     -- stranded mid-air restore = straight off the map). unanchor FIRST
@@ -2466,6 +2634,7 @@ local function glideToDropSpot()
       end
     end)
     Flags.DropSpotHeld = false
+    DropTo.frozen = nil
     restoreStand()
     local offMsg = d ~= nil and math.floor(d) or -1
     say("Spot ride rejected (" .. offMsg .. " studs off) - back where you started")
@@ -2536,6 +2705,7 @@ end
 holdDropSpot = function()
   pcall(function()
     if not Flags.DropSpotHeld then return end
+    if Flags.rideUntil ~= nil and tick() < Flags.rideUntil then return end
     local hrp = chestHRP()
     if not hrp then return end
     setDropPlatform(true)
@@ -4155,7 +4325,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.24", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.26", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4338,6 +4508,8 @@ local function dDropPass(myToken)
   -- drop in place. v3.16: no mid-pass travel at all - the old slip
   -- re-pin glide WAS the "teleports away while dropping". never throws.
   if cancelledDrop(myToken) then setStatus("Status: stopped") return 0 end
+  -- drop-to-player: fixed spot, or 1 stud in front of the named player.
+  DropTo.snapshot()
   -- latched spot: the server won't let you stay there, so don't travel at
   -- all - drop wherever you stand instead of ping-ponging.
   if Flags.spotLatched then
@@ -4347,9 +4519,9 @@ local function dDropPass(myToken)
     pcall(function()
       local hrp0 = chestHRP()
       if hrp0 ~= nil and hrp0.Position ~= nil then
-        local dx = hrp0.Position.X - DropSpotX
-        local dy = hrp0.Position.Y - DropSpotY
-        local dz = hrp0.Position.Z - DropSpotZ
+        local dx = hrp0.Position.X - DropTo.x
+        local dy = hrp0.Position.Y - DropTo.y
+        local dz = hrp0.Position.Z - DropTo.z
         already = math.sqrt(dx * dx + dy * dy + dz * dz)
       end
     end)
@@ -4360,6 +4532,10 @@ local function dDropPass(myToken)
       pcall(function()
         local hrp0 = chestHRP()
         if hrp0 ~= nil then hrp0.Anchored = true end
+      end)
+      pcall(function()
+        local h0 = chestHRP()
+        if h0 ~= nil then DropTo.frozen = {x = h0.Position.X, y = h0.Position.Y, z = h0.Position.Z} end
       end)
       anchorChar(true)
       setDropPlatform(true)
@@ -4376,15 +4552,23 @@ local function dDropPass(myToken)
           pcall(function() part.CanCollide = true end)
           pcall(function() part.Anchored = true end)
           pcall(function()
-            part.CFrame = CFrame.new(DropSpotX, DropSpotY - 4, DropSpotZ)
+            part.CFrame = CFrame.new(DropTo.x, DropTo.y - 4, DropTo.z)
           end)
           pcall(function() part.Parent = workspace end)
           Flags.DropPerch = part
         end
       end)
-      say("Already at spot - holding, dropping now")
+      if DropTo.player then
+        say("Already in front of " .. (DropTo.name or "?") .. " - holding, dropping now")
+      else
+        say("Already at spot - holding, dropping now")
+      end
     else
-      say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
+      if DropTo.player then
+        say("Drop: flying to " .. (DropTo.name or "?") .. " (1 stud in front)...")
+      else
+        say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
+      end
       local rode = false
       pcall(function() rode = glideToDropSpot() end)
       if not rode then recordSpotFail() end
@@ -4416,9 +4600,11 @@ local function dDropPass(myToken)
       pcall(function()
         local hrp = chestHRP()
         if hrp and hrp.Position then
-          local dx = hrp.Position.X - DropSpotX
-          local dy = hrp.Position.Y - DropSpotY
-          local dz = hrp.Position.Z - DropSpotZ
+          local rx, ry, rz = DropTo.x, DropTo.y, DropTo.z
+          if DropTo.frozen ~= nil then rx, ry, rz = DropTo.frozen.x, DropTo.frozen.y, DropTo.frozen.z end
+          local dx = hrp.Position.X - rx
+          local dy = hrp.Position.Y - ry
+          local dz = hrp.Position.Z - rz
           off = math.sqrt(dx * dx + dy * dy + dz * dz)
         end
       end)
@@ -4552,6 +4738,24 @@ local function dDropPass(myToken)
   return units
 end
 
+-- fresh paste starts from clean physics: an old session's freeze leaves
+-- Anchored parts + perch + PlatformStand on the LIVE character, and a new
+-- paste resets Flags but NOT the character - so every ride starts pinned
+-- and reads as "teleporter broke". clear it all once at load. never throws.
+pcall(function() anchorChar(false) end)
+pcall(function() setDropPlatform(false) end)
+pcall(function() setNoclip(false) end)
+pcall(function()
+  local hrp0 = chestHRP()
+  if hrp0 ~= nil then hrp0.Anchored = false end
+end)
+pcall(function()
+  if Flags.DropPerch ~= nil then
+    pcall(function() Flags.DropPerch:Destroy() end)
+    Flags.DropPerch = nil
+  end
+end)
+
 -- chest config (range + open behavior for the burst below)
 Flags.Auto = false
 Flags.From = 1
@@ -4622,7 +4826,24 @@ ChestTab:AddButton({
 
 local DropsTab = Window:AddTab("Drops", "package")
 
-DropsTab:AddLabel("Rides to your spot (285.6, 21.1, 194.1), freezes, then drops - Release to move", "package")
+DropsTab:AddLabel("Rides to your spot (or 1 stud in front of Drop Target), freezes, then drops - Release to move", "package")
+
+DropsTab:AddTextBox({
+  Title       = "Drop Target Player",
+  Icon        = "user",
+  Placeholder = "Username (blank = fixed spot)",
+  Default     = "",
+  Callback    = function(text)
+    local t = tostring(text or "")
+    t = string.gsub(t, "^%s*(.-)%s*$", "%1")
+    Flags.DropTarget = t
+    if t == "" then
+      say("Drop target cleared - using fixed spot")
+    else
+      say("Drop target: " .. t .. " - drops fly 1 stud in front of them")
+    end
+  end,
+})
 
 DropsTab:AddButton({
   Title    = "Go To Drop Spot",
@@ -4738,7 +4959,7 @@ DropsTab:AddButton({
   Text     = "Diag",
   Callback = function()
     task.spawn(function()
-      say("Diag: Serene v3.18 ride check")
+      say("Diag: Serene v3.25 ride check")
       local hrp = chestHRP()
       if hrp == nil then
         say("Diag: no character HRP - respawn first")
@@ -4781,6 +5002,11 @@ DropsTab:AddButton({
         end
       end)
       say("Diag: parts=" .. nP .. " anchored=" .. nA .. " hrp=(" .. math.floor(hx) .. "," .. math.floor(hy) .. "," .. math.floor(hz) .. ") " .. hInfo)
+      local own = "?"
+      pcall(function()
+        if isnetworkowner ~= nil then own = tostring(isnetworkowner(hrp)) end
+      end)
+      say("Diag: netowner=" .. own .. " (false = server owns you, no local move can stick)")
       pcall(function() glideToDropSpot() end)
       local gx, gy, gz = 0, 0, 0
       local nA2 = 0
