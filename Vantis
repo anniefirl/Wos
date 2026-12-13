@@ -1881,6 +1881,73 @@ local function isGuiOpen(gui)
   return open
 end
 
+-- auto-detect the bag toggle by safe test-press (v3.28): the name search
+-- misses icon-only buttons, and Visible flips don't rebuild the list
+-- (frozen counts). each plausible candidate is pressed once and watched:
+-- the one that flips the bag frame's open state wins, then is pressed
+-- again to restore. bounded (12 candidates max), state restored, cached
+-- for the session. never throws.
+local function autodetectBagToggle()
+  local pg = getPlayerGui()
+  if pg == nil then return nil end
+  local all = nil
+  pcall(function() all = pg:GetDescendants() end)
+  if all == nil then return nil end
+  local cands = {}
+  for _, d in ipairs(all) do
+    if #cands >= 12 then break end
+    local cls = ""
+    pcall(function() cls = tostring(d.ClassName) end)
+    if cls == "TextButton" or cls == "ImageButton" then
+      local vis = false
+      pcall(function() vis = d.Visible ~= false end)
+      if vis then
+        local n, t = "", ""
+        pcall(function() n = string.lower(tostring(d.Name or "")) end)
+        pcall(function() t = string.lower(tostring(d.Text or "")) end)
+        local both = n .. " " .. t
+        local bad = string.find(both, "drop", 1, true) or string.find(both, "discard", 1, true)
+          or string.find(both, "toss", 1, true) or string.find(both, "trash", 1, true)
+          or string.find(both, "delet", 1, true) or string.find(both, "confirm", 1, true)
+          or string.find(both, "cancel", 1, true) or string.find(both, "equip", 1, true)
+          or string.find(both, "sell", 1, true) or string.find(both, "shop", 1, true)
+          or string.find(both, "trade", 1, true) or string.find(both, "setting", 1, true)
+          or string.find(both, "close", 1, true)
+        local good = string.find(both, "invent", 1, true) or string.find(both, "bag", 1, true)
+          or string.find(both, "backpack", 1, true) or string.find(both, "pack", 1, true)
+          or string.find(both, "item", 1, true)
+        if good and not bad then cands[#cands + 1] = d end
+      end
+    end
+  end
+  if #cands == 0 then return nil end
+  say("Bag auto-detect: testing " .. #cands .. " button(s)...")
+  for _, b in ipairs(cands) do
+    local before, afterB = nil, nil
+    pcall(function()
+      local f = getInvFrame()
+      if f ~= nil then before = isGuiOpen(f) end
+    end)
+    if before ~= nil then
+      pcall(function() clickGui(b) end)
+      task.wait(0.5)
+      invFrameCache = nil
+      pcall(function()
+        local f = getInvFrame()
+        if f ~= nil then afterB = isGuiOpen(f) end
+      end)
+      if afterB ~= nil and afterB ~= before then
+        -- winner: press again to restore the state it just flipped.
+        pcall(function() clickGui(b) end)
+        task.wait(0.5)
+        invFrameCache = nil
+        return b
+      end
+    end
+  end
+  return nil
+end
+
 -- the button players tap to open the bag (used when forcing Visible is not enough)
 local function findInventoryToggle()
   local pg = getPlayerGui()
@@ -2151,7 +2218,35 @@ local function refreshInventory(expectChange)
     local after = nil
     pcall(function() after = DropDiag.bagKey() end)
     if before ~= nil and after ~= nil and before == after then
-      say("Bag list unchanged after rebuild (" .. after .. ") - counts may be frozen, tap the bag once if drops stall")
+      if not Flags.bagDetectDone then
+        Flags.bagDetectDone = true
+        say("Counts didn't move - auto-detecting the real bag button...")
+        local found = nil
+        pcall(function() found = autodetectBagToggle() end)
+        if found ~= nil then
+          invToggleCache = found
+          invToggleCacheAt = tick()
+          Flags.bagToggleWorks = true
+          local nm = "?"
+          pcall(function() nm = tostring(found.Name) end)
+          say("Bag button found: '" .. nm .. "' - type it into Bag Button Name so it's instant next time")
+          -- redo the rebuild through the real button once.
+          setBagOpen(false)
+          holdDropSpot()
+          setBagOpen(true)
+          holdDropSpot()
+          invFrameCache = nil
+          local after2 = nil
+          pcall(function() after2 = DropDiag.bagKey() end)
+          if after2 ~= nil and after2 ~= before then
+            say("Bag list updated (" .. after2 .. ")")
+          end
+        else
+          say("Bag list unchanged after rebuild (" .. after .. ") - counts may be frozen, tap the bag once if drops stall")
+        end
+      else
+        say("Bag list unchanged after rebuild (" .. after .. ") - counts may be frozen, tap the bag once if drops stall")
+      end
     end
   end
   return true
@@ -4364,7 +4459,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.27", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.28", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
