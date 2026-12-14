@@ -2417,11 +2417,11 @@ local function glideToDropSpot()
       local f = CFrame.Angles(0, yawRad, 0).LookVector
       local slope = math.tan(math.rad(math.abs(DropSpotAng[1])))
       if slope ~= slope then slope = 0.75 end
-      -- hover 1 stud forward of the copied spot along the facing, so the
-      -- pile lands ahead of the rig instead of under it. v3.35.
+      -- hover 1.5 studs forward of the copied spot along the facing, so
+      -- the pile lands ahead of the rig instead of under it. v3.35/36.
       local fl = math.sqrt(f.X * f.X + f.Z * f.Z)
       if fl > 0.001 then
-        here = here + Vector3.new(f.X / fl, 0, f.Z / fl)
+        here = here + Vector3.new(f.X / fl, 0, f.Z / fl) * 1.5
       end
       local there = here + f * 10 + Vector3.new(0, -10 * slope, 0)
       dest = CFrame.lookAt(here, there)
@@ -4468,7 +4468,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.35", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.36", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
