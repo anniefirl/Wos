@@ -2257,8 +2257,8 @@ end
 -- velocity flight, not a teleport: servers that rubber-band CFrame sets
 -- still accept movement. if the flight itself is rejected, arrival fails
 -- and drops run wherever the server keeps the rig. never throws.
-local DropSpotX, DropSpotY, DropSpotZ = 285.638, 21.081, 194.147
-local DropSpotAng = {-37.16, -174.97} -- pitch, yaw deg (copy-spot 2026-11-30)
+local DropSpotX, DropSpotY, DropSpotZ = 278.740, 28.684, 233.555
+local DropSpotAng = {-8.90, -27.64} -- pitch, yaw deg (copy-pos 2026-12-14)
 -- drop-to-player (v3.26): when Flags.DropTarget names someone in-game, drop
 -- passes fly to 1 stud in front of them instead of the fixed copy-spot.
 -- x/y/z snapshot per pass/ride; frozen = where the freeze actually landed
@@ -4459,7 +4459,7 @@ local Window = VantixUI:CreateWindow({
   AccentColor = Color3.fromRGB(95, 242, 255), -- serene cyan glow
   Size        = {560, 460},
 })
-Window:CreateTag("v3.31", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
+Window:CreateTag("v3.32", Color3.fromRGB(95, 242, 255), Color3.fromRGB(5, 8, 14), nil)
 Window:Notify({ Title = "Serene", Text = "Loaded. Hit Burst to collect.", Duration = 3 })
 
 -- CLEAN drop rewrite (v3.0): the old layered unit/spam system never landed
@@ -4701,7 +4701,7 @@ local function dDropPass(myToken)
       if DropTo.player then
         say("Drop: flying to " .. (DropTo.name or "?") .. " (1 stud in front)...")
       else
-        say("Drop: riding to your spot (285.6, 21.1, 194.1)...")
+        say("Drop: riding to your spot (278.7, 28.7, 233.6)...")
       end
       local rode = false
       pcall(function() rode = glideToDropSpot() end)
@@ -5035,7 +5035,7 @@ DropsTab:AddTextBox({
 
 DropsTab:AddButton({
   Title    = "Go To Drop Spot",
-  Subtitle = "Teleport to 285.6, 21.1, 194.1 without dropping",
+  Subtitle = "Teleport to 278.7, 28.7, 233.6 without dropping",
   Icon     = "navigation",
   Text     = "Go Spot",
   Callback = function()
